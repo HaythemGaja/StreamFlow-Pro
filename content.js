@@ -12,11 +12,39 @@
 
     let abLoop = { a: null, b: null, active: false };
     let audioCtx = null;
-    let gainNode = null;
-    let bassFilter = null;
-    let vocalFilter = null;
     let hudFadeTimer = null;
     let lastVideo = null; // most recently interacted-with video in THIS frame
+
+    // Stored values are untrusted (synced/hand-edited profiles): ignore
+    // non-finite values and clamp to the documented ranges (speed
+    // 0.25x-3.5x, volume 0-1) so NaN never reaches playbackRate/volume.
+    function validSpeed(value) {
+        const n = parseFloat(value);
+        if (!Number.isFinite(n)) return null;
+        return Math.min(3.5, Math.max(0.25, n));
+    }
+    function validVolume(value) {
+        const n = parseFloat(value);
+        if (!Number.isFinite(n)) return null;
+        return Math.min(1.0, Math.max(0.0, n));
+    }
+    // MV3 APIs return promises; a bare try/catch cannot see rejections.
+    function ignoreRejection(p) {
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+    function safePlay(v) {
+        try { ignoreRejection(v.play()); } catch (e) {}
+    }
+    function togglePictureInPicture(v) {
+        try {
+            ignoreRejection(document.pictureInPictureElement ? document.exitPictureInPicture() : v.requestPictureInPicture());
+        } catch (e) {}
+    }
+    function toggleFullscreen(v) {
+        try {
+            ignoreRejection(document.fullscreenElement ? document.exitFullscreen() : (v.parentElement || v).requestFullscreen());
+        } catch (e) {}
+    }
 
     // Tell the background worker that the video the user is watching lives in
     // this frame, so the popup sends commands to exactly this frame instead of
@@ -24,7 +52,7 @@
     function noteVideoActive(v) {
         if (!v || isAdVideo(v)) return;
         lastVideo = v;
-        try { chrome.runtime.sendMessage({ type: 'VIDEO_ACTIVE' }); } catch (e) {}
+        try { ignoreRejection(chrome.runtime.sendMessage({ type: 'VIDEO_ACTIVE' })); } catch (e) {}
     }
 
     ['click', 'keydown', 'pointerdown', 'touchstart'].forEach(evt => {
@@ -44,8 +72,10 @@
                 if (data.cs_ad_skipper_enabled !== undefined) adSkipperEnabled = data.cs_ad_skipper_enabled;
                 if (data.cs_auto_next !== undefined) autoNextEnabled = data.cs_auto_next;
                 if (data.cs_auto_unmute !== undefined) autoUnmuteEnabled = data.cs_auto_unmute;
-                if (data.cs_playback_speed) persistentSpeed = parseFloat(data.cs_playback_speed);
-                if (data.cs_global_volume !== undefined) globalVolume = parseFloat(data.cs_global_volume);
+                const loadedSpeed = validSpeed(data.cs_playback_speed);
+                if (loadedSpeed !== null) persistentSpeed = loadedSpeed;
+                const loadedVolume = validVolume(data.cs_global_volume);
+                if (loadedVolume !== null) globalVolume = loadedVolume;
                 if (data.cs_ambient_glow !== undefined) ambientGlowEnabled = data.cs_ambient_glow;
                 if (data.cs_mini_hud !== undefined) miniHudEnabled = data.cs_mini_hud;
                 if (data.cs_eq_preset) currentEqPreset = data.cs_eq_preset;
@@ -58,8 +88,8 @@
 
     function saveSetting(key, val) {
         const obj = { [key]: val };
-        chrome.storage.local.set(obj);
-        chrome.storage.sync.set(obj);
+        try { ignoreRejection(chrome.storage.local.set(obj)); } catch (e) {}
+        try { ignoreRejection(chrome.storage.sync.set(obj)); } catch (e) {}
     }
 
     loadAllSettings(() => {
@@ -195,7 +225,7 @@
     }
 
     function formatTime(secs) {
-        if (secs === null || isNaN(secs)) return '0:00';
+        if (!Number.isFinite(secs) || secs < 0) return '0:00';
         const m = Math.floor(secs / 60);
         const s = Math.floor(secs % 60);
         return `${m}:${s < 10 ? '0' : ''}${s}`;
@@ -216,8 +246,10 @@
         const v = getActiveVideo();
         if (!v) return;
         if (!v.paused) v.pause();
+        if (!Number.isFinite(v.currentTime)) return;
         const step = 0.04;
-        v.currentTime = forward ? Math.min(v.duration, v.currentTime + step) : Math.max(0, v.currentTime - step);
+        const dur = Number.isFinite(v.duration) ? v.duration : Infinity;
+        v.currentTime = forward ? Math.min(dur, v.currentTime + step) : Math.max(0, v.currentTime - step);
         showToast(`🎞️ Frame: ${v.currentTime.toFixed(2)}s`, '#00f2fe');
     }
 
@@ -261,21 +293,26 @@
             const source = audioCtx.createMediaElementSource(video);
             video.__sfAudioConnected = true;
 
-            bassFilter = audioCtx.createBiquadFilter();
+            const bassFilter = audioCtx.createBiquadFilter();
             bassFilter.type = 'lowshelf';
             bassFilter.frequency.value = 120;
 
-            vocalFilter = audioCtx.createBiquadFilter();
+            const vocalFilter = audioCtx.createBiquadFilter();
             vocalFilter.type = 'peaking';
             vocalFilter.frequency.value = 2000;
             vocalFilter.Q.value = 1.2;
 
-            gainNode = audioCtx.createGain();
+            const gainNode = audioCtx.createGain();
 
             source.connect(bassFilter);
             bassFilter.connect(vocalFilter);
             vocalFilter.connect(gainNode);
             gainNode.connect(audioCtx.destination);
+
+            // Per-video nodes: each MediaElementSource has its own chain,
+            // so presets must reach every connected video (previously only
+            // the most recently connected one's filters were reachable).
+            video.__sfEq = { bassFilter, vocalFilter, gainNode };
 
             applyEqPreset(currentEqPreset);
         } catch (e) {}
@@ -284,29 +321,30 @@
     function applyEqPreset(preset) {
         currentEqPreset = preset;
         saveSetting('cs_eq_preset', currentEqPreset);
-        if (!bassFilter || !vocalFilter || !gainNode) return;
 
+        let bassGain = 0, vocalGain = 0, masterGain = 1.0;
+        let label = '🎚️ EQ: Flat / Default', color = '#868fa6';
         if (preset === 'vocal') {
-            bassFilter.gain.value = -4;
-            vocalFilter.gain.value = 7;
-            gainNode.gain.value = 1.1;
-            showToast('🎚️ EQ: Vocal Clarity', '#f5b041');
+            bassGain = -4; vocalGain = 7; masterGain = 1.1;
+            label = '🎚️ EQ: Vocal Clarity'; color = '#f5b041';
         } else if (preset === 'bass') {
-            bassFilter.gain.value = 8;
-            vocalFilter.gain.value = -2;
-            gainNode.gain.value = 1.0;
-            showToast('🎚️ EQ: Bass Boost', '#f5b041');
+            bassGain = 8; vocalGain = -2; masterGain = 1.0;
+            label = '🎚️ EQ: Bass Boost'; color = '#f5b041';
         } else if (preset === 'night') {
-            bassFilter.gain.value = -3;
-            vocalFilter.gain.value = 3;
-            gainNode.gain.value = 0.9;
-            showToast('🎚️ EQ: Night Normalize', '#f5b041');
-        } else {
-            bassFilter.gain.value = 0;
-            vocalFilter.gain.value = 0;
-            gainNode.gain.value = 1.0;
-            showToast('🎚️ EQ: Flat / Default', '#868fa6');
+            bassGain = -3; vocalGain = 3; masterGain = 0.9;
+            label = '🎚️ EQ: Night Normalize'; color = '#f5b041';
         }
+
+        let applied = false;
+        getAllVideos().forEach((v) => {
+            const eq = v.__sfEq;
+            if (!eq) return;
+            eq.bassFilter.gain.value = bassGain;
+            eq.vocalFilter.gain.value = vocalGain;
+            eq.gainNode.gain.value = masterGain;
+            applied = true;
+        });
+        if (applied) showToast(label, color);
     }
 
     // 5. Ambient Glow & Resolution Lock
@@ -465,7 +503,7 @@
                 e.stopPropagation();
                 const v = getActiveVideo();
                 if (v) {
-                    v.paused ? v.play() : v.pause();
+                    if (v.paused) safePlay(v); else v.pause();
                     updateMiniHudPlayState();
                 }
             });
@@ -503,7 +541,7 @@
             hud.querySelector('.sf-pip-btn').addEventListener('click', (e) => {
                 e.stopPropagation();
                 const v = getActiveVideo();
-                if (v) document.pictureInPictureElement ? document.exitPictureInPicture() : v.requestPictureInPicture();
+                if (v) togglePictureInPicture(v);
             });
 
             hud.querySelector('.sf-shot-btn').addEventListener('click', (e) => {
@@ -589,7 +627,7 @@
 
         const vids = getAllVideos();
         vids.forEach(v => {
-            if (!isAdVideo(v) && !v.dataset.sfIsAd && v.muted) {
+            if (!isAdVideo(v) && !v.dataset.sfIsAd && v.dataset.sfUserMuted !== 'true' && v.muted) {
                 try {
                     v.muted = false;
                     v.volume = globalVolume;
@@ -624,7 +662,8 @@
 
     // 10. Hotkeys
     window.addEventListener('keydown', (e) => {
-        if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName) || document.activeElement.isContentEditable) return;
+        const ae = document.activeElement;
+        if (!ae || ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable) return;
         const v = getActiveVideo();
         if (!v) return;
 
@@ -638,6 +677,8 @@
         } else if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
             v.muted = !v.muted;
+            // A user mute must stick: auto-unmute skips videos flagged here.
+            if (v.muted) v.dataset.sfUserMuted = 'true'; else delete v.dataset.sfUserMuted;
             showToast(v.muted ? '🔇 Muted' : `🔊 Unmuted (${Math.round(v.volume * 100)}%)`);
         } else if (e.shiftKey && (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd')) {
             e.preventDefault(); 
@@ -685,16 +726,19 @@
             e.preventDefault(); toggleClearLoop();
         } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
             e.preventDefault(); captureScreenshot();
-        } else if (e.code === 'Space') { 
-            e.preventDefault(); 
-            v.paused ? v.play() : v.pause(); 
+        } else if (e.code === 'Space') {
+            e.preventDefault();
+            if (v.paused) safePlay(v); else v.pause();
             updateMiniHudPlayState();
-        } else if (e.code === 'KeyF') { e.preventDefault(); (v.parentElement || v).requestFullscreen(); }
+        } else if (e.code === 'KeyF') { e.preventDefault(); toggleFullscreen(v); }
     });
 
     // 11. Cross-Origin Safe Message Bridge
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const v = getActiveVideo();
+        // Only the async play() path may keep the port open; every sync
+        // action responds below so popup promises always settle.
+        let keepChannelOpen = false;
 
         if (msg.action === 'GET_MEDIA_STATUS') {
             let u = window.location.href;
@@ -706,7 +750,7 @@
 
             sendResponse({
                 url: u,
-                hostname: location.hostname.replace('www.', ''),
+                hostname: location.hostname.replace(/^www\./, ''),
                 title: title,
                 paused: v ? v.paused : true,
                 currentTime: v ? v.currentTime : 0,
@@ -721,7 +765,7 @@
             try { if (window.top && window.top.location) u = window.top.location.href; } catch(e) {}
 
             let title = document.title || 'Saved Video';
-            let site = location.hostname.replace('www.', '').split('.')[0];
+            let site = location.hostname.replace(/^www\./, '').split('.')[0];
 
             if (location.hostname.includes('youtube.com')) {
                 site = 'YouTube';
@@ -737,6 +781,7 @@
                 if (v.paused) {
                     // play() is async and can reject (autoplay policy) — never
                     // leave an unhandled rejection, and report the real state.
+                    keepChannelOpen = true;
                     v.play().then(() => sendResponse({ paused: false })).catch(() => sendResponse({ paused: true }));
                 } else {
                     v.pause();
@@ -747,17 +792,22 @@
                 sendResponse({ paused: true, noVideo: true });
             }
         } else if (msg.action === 'SEEK_OFFSET') {
-            if (v) v.currentTime += msg.offset;
+            const off = Number(msg.offset);
+            if (v && Number.isFinite(off)) v.currentTime += off;
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'SEEK_EXACT') {
-            if (v) v.currentTime = msg.time;
+            const t = Number(msg.time);
+            if (v && Number.isFinite(t)) v.currentTime = t;
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'UPDATE_SETTINGS') {
-            adSkipperEnabled = msg.settings.adSkipperEnabled;
-            autoNextEnabled = msg.settings.autoNextEnabled;
-            autoUnmuteEnabled = msg.settings.autoUnmuteEnabled;
-            ambientGlowEnabled = msg.settings.ambientGlowEnabled;
-            miniHudEnabled = msg.settings.miniHudEnabled;
-            forceHighResEnabled = msg.settings.forceHighResEnabled;
-            
+            const s = msg.settings || {};
+            if (s.adSkipperEnabled !== undefined) adSkipperEnabled = s.adSkipperEnabled;
+            if (s.autoNextEnabled !== undefined) autoNextEnabled = s.autoNextEnabled;
+            if (s.autoUnmuteEnabled !== undefined) autoUnmuteEnabled = s.autoUnmuteEnabled;
+            if (s.ambientGlowEnabled !== undefined) ambientGlowEnabled = s.ambientGlowEnabled;
+            if (s.miniHudEnabled !== undefined) miniHudEnabled = s.miniHudEnabled;
+            if (s.forceHighResEnabled !== undefined) forceHighResEnabled = s.forceHighResEnabled;
+
             saveSetting('cs_ad_skipper_enabled', adSkipperEnabled);
             saveSetting('cs_auto_next', autoNextEnabled);
             saveSetting('cs_auto_unmute', autoUnmuteEnabled);
@@ -768,38 +818,48 @@
             applyAmbientGlow();
             if (v) renderUpperCenterHudOnVideo(v);
 
-            if (msg.settings.persistentSpeed) {
-                persistentSpeed = msg.settings.persistentSpeed;
+            const newSpeed = validSpeed(s.persistentSpeed);
+            if (newSpeed !== null) {
+                persistentSpeed = newSpeed;
                 saveSetting('cs_playback_speed', persistentSpeed);
                 enforcePersistentMedia();
                 updateMiniHudPlayState();
             }
-            if (msg.settings.globalVolume !== undefined) {
-                globalVolume = msg.settings.globalVolume;
+            const newVolume = validVolume(s.globalVolume);
+            if (newVolume !== null) {
+                globalVolume = newVolume;
                 saveSetting('cs_global_volume', globalVolume);
                 enforcePersistentMedia();
             }
-            if (msg.settings.eqPreset) {
-                applyEqPreset(msg.settings.eqPreset);
+            if (s.eqPreset) {
+                applyEqPreset(s.eqPreset);
             }
             sendResponse({ status: 'ok' });
         } else if (msg.action === 'TRIGGER_PIP') {
-            if (v) document.pictureInPictureElement ? document.exitPictureInPicture() : v.requestPictureInPicture();
+            if (v) togglePictureInPicture(v);
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'TRIGGER_FOCUS') {
-            if (v) document.fullscreenElement ? document.exitFullscreen() : (v.parentElement || v).requestFullscreen();
+            if (v) toggleFullscreen(v);
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'TRIGGER_SCREENSHOT') {
             if (v) captureScreenshot();
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'SET_AB_A') {
             if (v) setPointA();
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'SET_AB_B') {
             if (v) setPointB();
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'CLEAR_AB') {
             if (v) toggleClearLoop();
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'STEP_FRAME_FWD') {
             if (v) stepFrame(true);
+            sendResponse({ status: 'ok' });
         } else if (msg.action === 'STEP_FRAME_BACK') {
             if (v) stepFrame(false);
+            sendResponse({ status: 'ok' });
         }
-        return true;
+        return keepChannelOpen;
     });
 })();

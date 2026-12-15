@@ -10,13 +10,14 @@ const activeFrameByTab = {}; // tabId -> frameId
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'UPDATE_BADGE') {
-    const count = message.count > 0 ? message.count.toString() : '';
+    const n = Math.floor(Number(message.count));
+    const count = Number.isFinite(n) && n > 0 ? n.toString() : '';
     chrome.action.setBadgeText({ text: count });
     chrome.action.setBadgeBackgroundColor({ color: '#f5b041' });
     return; // synchronous, no response needed
   }
 
-  if (message.type === 'VIDEO_ACTIVE' && sender.tab && Number.isInteger(sender.frameId)) {
+  if (message.type === 'VIDEO_ACTIVE' && sender.tab && Number.isInteger(sender.tab.id) && Number.isInteger(sender.frameId) && sender.frameId >= 0) {
     activeFrameByTab[sender.tab.id] = sender.frameId;
     return;
   }

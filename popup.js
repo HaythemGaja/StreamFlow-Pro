@@ -10,6 +10,22 @@ document.addEventListener('DOMContentLoaded', () => {
     let isDraggingScrubber = false;
     let lastKnownPaused = true; // mirrors the video state for the play/pause icon
 
+    // Same validation as the content script: ignore non-finite stored
+    // values, clamp speed to 0.25x-3.5x and volume to 0-1.
+    function validSpeed(value) {
+        const n = parseFloat(value);
+        if (!Number.isFinite(n)) return null;
+        return Math.min(3.5, Math.max(0.25, n));
+    }
+    function validVolume(value) {
+        const n = parseFloat(value);
+        if (!Number.isFinite(n)) return null;
+        return Math.min(1.0, Math.max(0.0, n));
+    }
+    function ignoreRejection(p) {
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+
     // Elements
     const gmcDomain = document.getElementById('gmc-domain');
     const gmcTitle = document.getElementById('gmc-title');
@@ -75,7 +91,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function formatTime(s) {
-        if (!s || isNaN(s)) return '0:00';
+        if (!Number.isFinite(s) || s <= 0) return '0:00';
         const m = Math.floor(s / 60);
         const sec = Math.floor(s % 60);
         return `${m}:${sec < 10 ? '0' : ''}${sec}`;
@@ -95,7 +111,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // the top frame (0) when unknown or unreachable.
     function withTargetTab(cb) {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            if (!tabs[0]) return;
+            if (!tabs[0]) { cb(null, 0); return; }
             const tabId = tabs[0].id;
             chrome.runtime.sendMessage({ type: 'GET_TARGET_FRAME', tabId }, (res) => {
                 cb(tabId, (res && Number.isInteger(res.frameId)) ? res.frameId : 0);
@@ -120,13 +136,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function sendTabAction(action, data = {}) {
         withTargetTab((tabId, frameId) => {
+            if (!tabId) return;
             sendToFrame(tabId, frameId, Object.assign({ action }, data));
         });
     }
 
     // 1. Poll Active Tab for Live Media Status
+    let pollInFlight = false;
     function pollLiveMedia() {
+        if (pollInFlight) return; // a slow reply must not stack overlapping polls
+        pollInFlight = true;
         withTargetTab(async (tabId, frameId) => {
+          try {
+            if (!tabId) return;
             const res = await sendToFrame(tabId, frameId, { action: 'GET_MEDIA_STATUS' });
             if (!res || !res.hasVideo) {
                 // No content script or no video on this page — say so instead of
@@ -151,6 +173,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 timeCurrent.innerText = formatTime(res.currentTime);
                 gmcScrubber.value = (res.currentTime / durationSec) * 100;
             }
+          } finally {
+            pollInFlight = false;
+          }
         });
     }
 
@@ -211,15 +236,19 @@ document.addEventListener('DOMContentLoaded', () => {
         chrome.storage.sync.get(storageKeys, (syncData) => {
             const data = Object.assign({}, syncData, localData);
             if (data.cs_ad_skipper_enabled !== undefined) adSkipperEnabled = data.cs_ad_skipper_enabled;
-            if (data.cs_playback_speed) persistentSpeed = parseFloat(data.cs_playback_speed);
-            if (data.cs_global_volume !== undefined) globalVolume = parseFloat(data.cs_global_volume);
+            const loadedSpeed = validSpeed(data.cs_playback_speed);
+            if (loadedSpeed !== null) persistentSpeed = loadedSpeed;
+            const loadedVolume = validVolume(data.cs_global_volume);
+            if (loadedVolume !== null) globalVolume = loadedVolume;
             if (data.cs_eq_preset) currentEqPreset = data.cs_eq_preset;
             if (data.cs_auto_next !== undefined) autoNextEnabled = data.cs_auto_next;
             if (data.cs_ambient_glow !== undefined) ambientGlowEnabled = data.cs_ambient_glow;
             if (data.cs_watch_later) watchLaterList = data.cs_watch_later;
 
-            // Sync UI
-            cardSpeedSelect.value = persistentSpeed.toString();
+            // Sync UI. Match numerically: String(1.0) is '1', which equals
+            // no option value ('1.0') and would blank the select.
+            const speedOption = Array.from(cardSpeedSelect.options || []).find(o => parseFloat(o.value) === persistentSpeed);
+            if (speedOption) cardSpeedSelect.value = speedOption.value;
             volumeSlider.value = Math.round(globalVolume * 100);
             volumeVal.innerText = `${Math.round(globalVolume * 100)}%`;
             eqSelect.value = currentEqPreset;
@@ -240,11 +269,11 @@ document.addEventListener('DOMContentLoaded', () => {
             cs_auto_next: autoNextEnabled,
             cs_ambient_glow: ambientGlowEnabled
         };
-        chrome.storage.local.set(obj);
+        ignoreRejection(chrome.storage.local.set(obj));
 
         clearTimeout(syncTimer);
         syncTimer = setTimeout(() => {
-            chrome.storage.sync.set(obj).catch(() => {});
+            ignoreRejection(chrome.storage.sync.set(obj));
         }, 500);
 
         sendTabAction('UPDATE_SETTINGS', {
@@ -267,11 +296,23 @@ document.addEventListener('DOMContentLoaded', () => {
         saveSettings();
     });
 
+    let volumeSaveTimer = null;
     volumeSlider.addEventListener('input', (e) => {
         const val = parseInt(e.target.value);
         globalVolume = val / 100;
         volumeVal.innerText = `${val}%`;
-        saveSettings();
+        // Coalesce drag ticks into one settings sync per pause (the label
+        // above stays instant); 'change' below flushes on release.
+        clearTimeout(volumeSaveTimer);
+        volumeSaveTimer = setTimeout(() => { volumeSaveTimer = null; saveSettings(); }, 150);
+    });
+
+    volumeSlider.addEventListener('change', () => {
+        if (volumeSaveTimer !== null) {
+            clearTimeout(volumeSaveTimer);
+            volumeSaveTimer = null;
+            saveSettings();
+        }
     });
 
     eqSelect.addEventListener('change', (e) => {
@@ -315,7 +356,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 4. WATCH LATER QUEUE RENDERER
     function renderWatchLater() {
         wlCount.innerText = watchLaterList.length;
-        chrome.runtime.sendMessage({ type: 'UPDATE_BADGE', count: watchLaterList.length });
+        ignoreRejection(chrome.runtime.sendMessage({ type: 'UPDATE_BADGE', count: watchLaterList.length }));
         wlList.innerHTML = '';
 
         if (watchLaterList.length === 0) {
@@ -324,19 +365,39 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         watchLaterList.forEach(item => {
+            // Titles/sites come from web pages: build with textContent so
+            // page-controlled strings can never inject markup into the popup.
             const el = document.createElement('div');
             el.className = 'wl-item';
-            el.innerHTML = `
-                <div class="wl-title" title="${item.title}">${item.title}</div>
-                <div style="font-size:9px; color:#8a92a6; display:flex; justify-content:space-between;">
-                    <span>📅 ${item.date}</span>
-                    <span style="color:var(--gmc-blue); font-weight:bold;">${item.site || 'Web'}</span>
-                </div>
-                <div class="wl-actions">
-                    <button class="wl-btn-play">▶ Play</button>
-                    <button class="wl-btn-del">✕</button>
-                </div>
-            `;
+
+            const titleEl = document.createElement('div');
+            titleEl.className = 'wl-title';
+            titleEl.setAttribute('title', item.title);
+            titleEl.textContent = item.title;
+            el.appendChild(titleEl);
+
+            const metaEl = document.createElement('div');
+            metaEl.style.cssText = 'font-size:9px; color:#8a92a6; display:flex; justify-content:space-between;';
+            const dateEl = document.createElement('span');
+            dateEl.textContent = `📅 ${item.date}`;
+            const siteEl = document.createElement('span');
+            siteEl.style.cssText = 'color:var(--gmc-blue); font-weight:bold;';
+            siteEl.textContent = item.site || 'Web';
+            metaEl.appendChild(dateEl);
+            metaEl.appendChild(siteEl);
+            el.appendChild(metaEl);
+
+            const actionsEl = document.createElement('div');
+            actionsEl.className = 'wl-actions';
+            const playBtn = document.createElement('button');
+            playBtn.className = 'wl-btn-play';
+            playBtn.textContent = '▶ Play';
+            const delBtn = document.createElement('button');
+            delBtn.className = 'wl-btn-del';
+            delBtn.textContent = '✕';
+            actionsEl.appendChild(playBtn);
+            actionsEl.appendChild(delBtn);
+            el.appendChild(actionsEl);
             el.querySelector('.wl-btn-play').addEventListener('click', () => {
                 chrome.tabs.create({ url: item.url });
             });
@@ -355,35 +416,40 @@ document.addEventListener('DOMContentLoaded', () => {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
             if (!tabs[0]) return;
 
-            chrome.tabs.sendMessage(tabs[0].id, { action: 'GET_METADATA' }, { frameId: 0 }, (res) => {
-                let finalUrl = (res && res.url) || tabs[0].url || '';
-                let finalTitle = (res && res.title) || tabs[0].title || 'Saved Video';
-                let site = (res && res.site) || 'Web';
+            // Ask the elected frame (where the watched video lives), not
+            // blindly frame 0 — same targeting as every other popup command.
+            withTargetTab((tabId, frameId) => {
+                if (!tabId) return;
+                sendToFrame(tabId, frameId, { action: 'GET_METADATA' }).then((res) => {
+                    let finalUrl = (res && res.url) || tabs[0].url || '';
+                    let finalTitle = (res && res.title) || tabs[0].title || 'Saved Video';
+                    let site = (res && res.site) || 'Web';
 
-                if (!finalUrl || finalUrl === 'about:blank' || finalUrl.startsWith('chrome://')) {
-                    popupToast('⚠️ Please open or play a video first!');
-                    return;
-                }
+                    if (!finalUrl || finalUrl === 'about:blank' || finalUrl.startsWith('chrome://')) {
+                        popupToast('⚠️ Please open or play a video first!');
+                        return;
+                    }
 
-                // Check duplicate
-                if (watchLaterList.some(i => i.url === finalUrl)) {
-                    popupToast('ℹ️ Video is already in your Watch Later queue!');
-                    wlContainer.classList.add('open');
-                    return;
-                }
+                    // Check duplicate
+                    if (watchLaterList.some(i => i.url === finalUrl)) {
+                        popupToast('ℹ️ Video is already in your Watch Later queue!');
+                        wlContainer.classList.add('open');
+                        return;
+                    }
 
-                const newItem = {
-                    id: Date.now(),
-                    title: finalTitle.slice(0, 65),
-                    url: finalUrl,
-                    site: site,
-                    date: new Date().toLocaleDateString()
-                };
+                    const newItem = {
+                        id: Date.now(),
+                        title: finalTitle.slice(0, 65),
+                        url: finalUrl,
+                        site: site,
+                        date: new Date().toLocaleDateString()
+                    };
 
-                watchLaterList.unshift(newItem);
-                chrome.storage.local.set({ cs_watch_later: watchLaterList }, () => {
-                    renderWatchLater();
-                    wlContainer.classList.add('open');
+                    watchLaterList.unshift(newItem);
+                    chrome.storage.local.set({ cs_watch_later: watchLaterList }, () => {
+                        renderWatchLater();
+                        wlContainer.classList.add('open');
+                    });
                 });
             });
         });

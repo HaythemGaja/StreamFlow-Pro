@@ -2,7 +2,7 @@
 
 **Take control of every video on the web.** Universal speed control, persistent volume, A-B loop, frame stepping, audio EQ, picture-in-picture, and more — all in one sleek popup.
 
-![Version](https://img.shields.io/badge/version-2.8.4-blue)
+![Version](https://img.shields.io/badge/version-2.8.5-blue)
 ![Platform](https://img.shields.io/badge/platform-Chrome-green)
 ![Manifest](https://img.shields.io/badge/manifest-V3-orange)
 
@@ -15,9 +15,9 @@
 - **🔁 A-B loop** — repeat any section of a video, perfect for learning and practice
 - **🎞️ Frame stepping** — move frame-by-frame forward or backward
 - **📸 Screenshot** — capture any video frame instantly
-- **🎚️ 10-band audio equalizer** — presets plus custom tuning, with volume boost past 100%
+- **🎚️ Audio equalizer** — four presets (Flat, Vocal Clarity, Bass Boost, Night) applied with WebAudio filters
 - **📺 Force HD** — always play YouTube at the highest available quality
-- **🚫 Autoplay & ad handling** — auto-unmute, autoplay blocking, and Turbo Ad-Skipper
+- **🚫 Ad handling** — auto-unmute and Turbo Ad-Skipper (ads play muted at 16x)
 - **⌨️ Full keyboard shortcuts** — control everything without touching the mouse
 - **🔖 Watch Later** — save videos to revisit anytime
 - **🌙 Dark mode popup** — easy on the eyes
@@ -38,7 +38,7 @@
 | `\` | Clear A-B loop |
 | `S` | Capture screenshot |
 
-*Shortcuts work when a video is focused and you're not typing in a text field.*
+*Shortcuts apply to the active video and are inactive while you are typing in a text field or using a form control.*
 
 ## 📦 Installation
 
@@ -58,7 +58,7 @@ StreamFlow Pro respects your privacy:
 
 - All settings are stored **locally** in your browser (`chrome.storage`) — nothing is uploaded anywhere
 - No accounts, no tracking, no analytics
-- The extension only activates its video controls on pages you visit; it never reads page content beyond finding video elements
+- The extension only activates its video controls on pages you visit; it reads video elements and the page title (only to label Watch Later entries) — nothing leaves your browser
 
 ## ☕ Support the project
 

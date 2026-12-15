@@ -258,3 +258,179 @@ per-frame `lastVideo` election with largest-visible fallback.
 - Ad detection, auto-next, and HUD placement on live sites were not
   exercised; see F1, F5, F11.
 
+---
+
+# CHANGES-EMBER — second pass (fresh eyes, append)
+
+Scope: the whole tree was re-read as if new, including the first-pass
+fixes themselves. First-pass items 1–29 and F1–F12 were not redone;
+F1–F12 remain open as recorded there (each was re-checked against the
+current code and none became safely fixable blind). Only `content.js`,
+`popup.js`, and `tests/ember.test.js` changed in this pass.
+`background.js`, `manifest.json`, `popup.html`, `README.md`, and the
+icons held up and were not touched. No redesign, no new feature, no
+layout/content change beyond the one toast wording in fix 30 (an
+invalid loop point previously toasted a false "(Active)"). Nothing was
+removed. No commit, push, or remote was touched. No emulator or
+browser was started.
+
+## Verification (exact, this machine)
+
+- Baseline re-run at pass start: **31 passed, 0 failed** (the first-pass
+  suite as left).
+- 18 tests were added to `tests/ember.test.js` (49 total): 15 pinning
+  the fixes below, 3 static pins for verified-sound facts (popup id
+  cross-reference, no network egress calls, icon dimensions).
+- Before production fixes (new tests against pass-1 code): **49 tests,
+  34 passed, 15 failed** — the 31 first-pass tests and the 3 static
+  pins passed; all 15 fix-pinning tests failed.
+- One harness correction was made after that baseline run: the
+  `AudioContext.resume()` test first passed vacuously because the fake
+  context starts `running`, so `resume()` was never called. The test
+  now starts the context `suspended` and asserts `resume()` ran once
+  (test only). Re-run before fixes: still 49 tests, 34 passed, 15
+  failed, with the resume test now failing for the right reason.
+- After fixes: **49 passed, 0 failed.** `node --check` on
+  `background.js`, `content.js`, `popup.js`: OK.
+- One pre-existing test was updated for fix 37: the rejected-sync-write
+  test now ticks the fake timers so the debounced sync write fires
+  before the unhandled-rejection assertion. Its assertion is unchanged.
+- No build command exists (plain unpacked MV3 extension, no
+  `package.json`, no bundler), so no build was run. That is stated
+  plainly, not faked.
+
+## Fixes applied (numbering continues from the first pass)
+
+### `content.js`
+
+30. **A-B loop with B at/before A pinned playback at A.** `setPointB`
+    set `active = true` unconditionally; with B <= A the timeupdate
+    handler sought to A on every tick. `setPointB` now activates only
+    when B > A (mirroring `setPointA`), the toast says B must be after
+    A in the invalid case, and the timeupdate guard re-checks
+    `a < b`. Valid loops are unchanged.
+31. **Unknown EQ preset was persisted verbatim.** `applyEqPreset`
+    stored and saved any string; a corrupt `cs_eq_preset` then blanked
+    the popup select (fix 38 covers the popup side). Presets are now
+    normalized against `flat|vocal|bass|night`, defaulting to `flat`.
+32. **Ad-restore unmuted user-muted videos.** The ad-skipper forced
+    `muted = false` when an ad flag cleared, undoing a mute that
+    predated the break (including the M-key mute from fix 11). The
+    pre-ad mute is snapshotted on the first ad tick
+    (`__sfMutedBeforeAd`, taken before forcing mute) and restored.
+33. **Hotkey guard missed focused buttons.** The guard listed INPUT,
+    TEXTAREA, and SELECT, so Space/arrows were hijacked from a focused
+    `<button>` (and the README footnote overclaimed "form control").
+    `BUTTON` is now guarded, matching the README.
+34. **Ctrl/Meta+F and Ctrl+Space were hijacked.** The F and Space
+    branches lacked the `!ctrlKey && !metaKey` guards the R/M/S
+    branches already had, so Ctrl+F could toggle fullscreen (and
+    `preventDefault`) instead of find. Both branches now guard.
+35. **`audioCtx.resume()` rejection was unhandled.** The filtered
+    bare-promise sweep of fix 14 missed this site; a rejected resume
+    (autoplay policy) surfaced as an unhandled rejection. Now guarded.
+36. **`TOGGLE_PLAY` could throw before responding.** A synchronous
+    `play()` throw escaped the message listener: no response, port
+    left hanging. The call is now `Promise.resolve(v.play())` inside
+    try/catch; on throw it responds `{paused: true}` and closes the
+    channel.
+37. **Every hotkey press burned a sync write.** `saveSetting` wrote
+    `chrome.storage.sync` per call, so mashing Shift± fired one sync
+    `set()` per press against the per-minute quota (rejections were
+    already swallowed by fix 14, silently losing the sync). Sync
+    writes are now coalesced into one batched write 500 ms after the
+    last change, mirroring the popup; local writes stay immediate and
+    local still wins on load. Trade-off, disclosed: closing the tab
+    within 500 ms of a hotkey change can lose that value's
+    cross-device sync propagation; the local value is retained.
+
+### `popup.js`
+
+38. **Corrupt stored EQ preset blanked the EQ select.** The load path
+    assigned any truthy `cs_eq_preset` to `eqSelect.value`; an unknown
+    value matches no option. Load now allowlists the four presets
+    (same set as fix 31).
+39. **Corrupt Watch Later storage crashed the popup.** A non-array
+    `cs_watch_later` made `renderWatchLater` throw on `.forEach`, and
+    null/url-less items threw on `item.title`. Load now requires an
+    array and drops items without a non-empty string `url`; render
+    coerces missing title/date. Real items render as before.
+40. **`tabs` could be `undefined` in tabs.query callbacks.** Both
+    `withTargetTab` and the Save Video handler dereferenced `tabs[0]`
+    directly, throwing when Chrome reports an error with no array.
+    Both now guard `!tabs || !tabs[0]`.
+41. **Popup saves clobbered three stored settings to true.** The popup
+    never loaded `cs_auto_unmute`, `cs_mini_hud`, or
+    `cs_force_high_res`, yet sent hardcoded `true` for all three on
+    every settings save, silently re-enabling them in the content
+    script (which persists them). The popup now loads the stored
+    values and sends them back; defaults are unchanged (all true, as
+    before, since the popup has no UI rows for them).
+42. **`sendToFrame` could reject into unhandled rejections.** A
+    synchronous `tabs.sendMessage` throw rejected the returned
+    promise; the poll's `finally` cleared its flag but the rejection
+    went unhandled, and fire-and-forget actions never caught it. Both
+    the initial send and the frame-0 retry now resolve `null` on a
+    synchronous throw.
+43. **Remaining bare MV3 promises in the popup.** `chrome.tabs.create`
+    (Donate, GitHub, Watch Later Play) and the Watch Later delete
+    `storage.local.set` were the last unguarded promise sites (the
+    delete write was missed by fix 24). All four now go through
+    `ignoreRejection`. A failed delete write leaves the in-memory
+    list correct; the item reappears on next open — same posture as
+    fix 24.
+
+## Found, not fixed (new; mechanism included)
+
+- **F13. Popup toggle switches are mouse-only.** The `.gmc-switch`
+  divs have no `tabindex`, role, ARIA state, or keyboard handler, so
+  they cannot be operated or announced by keyboard/screen reader.
+  Fixing needs focus/ARIA/key handling design, beyond a smallest
+  change; left as-is.
+- **F14. `TRIGGER_FOCUS` is a dead action.** The content script
+  handles it, but the popup never sends it (no fullscreen button);
+  fullscreen is reachable via the F hotkey only. Harmless dead code;
+  removal deferred rather than churned blind.
+- **F15. Unguarded `document.body`/`document.head` appends.**
+  `showToast`, `applyAmbientGlow`, and HUD creation append without a
+  null check. No reachable path was verified: the HUD and toasts only
+  fire around video playback, which requires a rendered document
+  body. Left; a guard would be trivial if a real case appears.
+- **F16. Non-quarter stored speed displays wrong in the popup.** A
+  finite but hand-edited speed such as 0.3 matches no `<option>`; the
+  popup select keeps its previous/default display while the content
+  applies 0.3 (same family as F4). Snapping to an option would
+  silently change the applied speed; left as-is.
+
+## Verified sound this pass (pinned by new static tests, unchanged)
+
+Popup id cross-reference (every `getElementById` exists in
+`popup.html` except the dynamically created `sf-popup-toast`); no
+network egress calls (`fetch`, XHR, WebSocket, beacon, EventSource)
+in any script, backing the README privacy bullet; icon PNGs are
+16/32/48/128 px as named and as the manifest declares. README claims
+were re-audited against the code and hold (fix 33 makes the shortcuts
+footnote literally true).
+
+## Removals and additions (disclosed)
+
+- Removals: none. No file, feature, row, or line of user-facing
+  content was removed. The only wording changed is the invalid
+  A-B-loop-point toast (fix 30), which previously asserted a false
+  "(Active)" state.
+- Additions: 18 tests in the existing harness file; this section.
+  No new files, no new dependencies.
+
+## Unverified, plainly
+
+- Still no real-browser run: all behavior evidence is the fake-DOM
+  harness, syntax checks, and source cross-checks quoted above.
+  First-pass unverified items (live-site ad detection, PiP,
+  fullscreen, WebAudio routing, service-worker lifetime, F1–F12)
+  remain unverified and open.
+- Focus semantics (fixes 33–34) are pinned in the fake DOM only;
+  real Chrome focus and browser-reserved-chord behavior were not
+  driven.
+- The sync debounce (fix 37) is pinned with fake timers; real
+  `chrome.storage.sync` quota timing was not exercised.
+

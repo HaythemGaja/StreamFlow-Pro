@@ -86,10 +86,22 @@
         });
     }
 
+    // Local writes are immediate (local wins on load); sync writes are
+    // coalesced like the popup's, so mashing a speed hotkey cannot burn
+    // the per-minute sync write quota one set() per keypress.
+    let syncWriteTimer = null;
+    let pendingSyncWrites = {};
     function saveSetting(key, val) {
         const obj = { [key]: val };
         try { ignoreRejection(chrome.storage.local.set(obj)); } catch (e) {}
-        try { ignoreRejection(chrome.storage.sync.set(obj)); } catch (e) {}
+        pendingSyncWrites[key] = val;
+        if (syncWriteTimer !== null) clearTimeout(syncWriteTimer);
+        syncWriteTimer = setTimeout(() => {
+            syncWriteTimer = null;
+            const batch = pendingSyncWrites;
+            pendingSyncWrites = {};
+            try { ignoreRejection(chrome.storage.sync.set(batch)); } catch (e) {}
+        }, 500);
     }
 
     loadAllSettings(() => {
@@ -211,8 +223,14 @@
         if (!v) return;
         if (abLoop.a === null) abLoop.a = 0;
         abLoop.b = v.currentTime;
-        abLoop.active = true;
-        showToast(`🔁 Loop Point B: ${formatTime(abLoop.b)} (Active)`, '#2ecc71');
+        // B at/before A can never loop (timeupdate would pin playback at
+        // A); mirror setPointA and keep the loop inactive until valid.
+        abLoop.active = abLoop.b > abLoop.a;
+        if (abLoop.active) {
+            showToast(`🔁 Loop Point B: ${formatTime(abLoop.b)} (Active)`, '#2ecc71');
+        } else {
+            showToast(`🔁 Loop Point B: ${formatTime(abLoop.b)} (must be after A at ${formatTime(abLoop.a)})`, '#f5b041');
+        }
         updateMiniHudPlayState();
     }
 
@@ -234,7 +252,7 @@
     document.addEventListener('timeupdate', (e) => {
         if (e.target && e.target.tagName === 'VIDEO' && abLoop.active) {
             const v = e.target;
-            if (abLoop.b !== null && v.currentTime >= abLoop.b) {
+            if (abLoop.a !== null && abLoop.b !== null && abLoop.a < abLoop.b && v.currentTime >= abLoop.b) {
                 v.currentTime = abLoop.a || 0;
                 v.play().catch(() => {});
             }
@@ -287,7 +305,7 @@
                 audioCtx = new (window.AudioContext || window.webkitAudioContext)();
             }
             if (audioCtx.state === 'suspended') {
-                audioCtx.resume();
+                ignoreRejection(audioCtx.resume());
             }
 
             const source = audioCtx.createMediaElementSource(video);
@@ -319,6 +337,9 @@
     }
 
     function applyEqPreset(preset) {
+        // Unknown/corrupt preset names (hand-edited storage) mean flat,
+        // not a persisted bogus value the popup select cannot display.
+        if (!['flat', 'vocal', 'bass', 'night'].includes(preset)) preset = 'flat';
         currentEqPreset = preset;
         saveSetting('cs_eq_preset', currentEqPreset);
 
@@ -607,13 +628,18 @@
         const vids = getAllVideos();
         vids.forEach(v => {
             if (isAdVideo(v)) {
+                // Snapshot the pre-ad mute on the first ad tick (before
+                // forcing mute) so restore does not unmute a user-muted
+                // video when the break ends.
+                if (v.dataset.sfIsAd !== "true") v.__sfMutedBeforeAd = v.muted;
                 if (v.playbackRate !== 16.0) v.playbackRate = 16.0;
                 if (!v.muted) v.muted = true;
                 v.dataset.sfIsAd = "true";
             } else if (v.dataset.sfIsAd === "true") {
                 delete v.dataset.sfIsAd;
                 v.playbackRate = persistentSpeed;
-                v.muted = false;
+                v.muted = !!v.__sfMutedBeforeAd;
+                delete v.__sfMutedBeforeAd;
                 v.volume = globalVolume;
             }
         });
@@ -663,7 +689,7 @@
     // 10. Hotkeys
     window.addEventListener('keydown', (e) => {
         const ae = document.activeElement;
-        if (!ae || ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable) return;
+        if (!ae || ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(ae.tagName) || ae.isContentEditable) return;
         const v = getActiveVideo();
         if (!v) return;
 
@@ -726,11 +752,11 @@
             e.preventDefault(); toggleClearLoop();
         } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
             e.preventDefault(); captureScreenshot();
-        } else if (e.code === 'Space') {
+        } else if (e.code === 'Space' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
             if (v.paused) safePlay(v); else v.pause();
             updateMiniHudPlayState();
-        } else if (e.code === 'KeyF') { e.preventDefault(); toggleFullscreen(v); }
+        } else if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleFullscreen(v); }
     });
 
     // 11. Cross-Origin Safe Message Bridge
@@ -781,8 +807,14 @@
                 if (v.paused) {
                     // play() is async and can reject (autoplay policy) — never
                     // leave an unhandled rejection, and report the real state.
-                    keepChannelOpen = true;
-                    v.play().then(() => sendResponse({ paused: false })).catch(() => sendResponse({ paused: true }));
+                    // Promise.resolve also absorbs a synchronous throw.
+                    try {
+                        keepChannelOpen = true;
+                        Promise.resolve(v.play()).then(() => sendResponse({ paused: false })).catch(() => sendResponse({ paused: true }));
+                    } catch (e) {
+                        keepChannelOpen = false;
+                        sendResponse({ paused: true });
+                    }
                 } else {
                     v.pause();
                     updateMiniHudPlayState();

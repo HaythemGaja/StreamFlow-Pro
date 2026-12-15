@@ -5,6 +5,11 @@ document.addEventListener('DOMContentLoaded', () => {
     let currentEqPreset = 'flat';
     let autoNextEnabled = true;
     let ambientGlowEnabled = false;
+    // No popup UI rows for these three; load and re-send the stored
+    // values instead of clobbering them to true on every save.
+    let autoUnmuteEnabled = true;
+    let miniHudEnabled = true;
+    let forceHighResEnabled = true;
     let watchLaterList = [];
     let durationSec = 0;
     let isDraggingScrubber = false;
@@ -60,7 +65,7 @@ document.addEventListener('DOMContentLoaded', () => {
             popupToast('☕ Donations opening soon — thanks for the support!');
             return;
         }
-        chrome.tabs.create({ url: DONATE_URL });
+        ignoreRejection(chrome.tabs.create({ url: DONATE_URL }));
     }
     document.getElementById('btn-donate').addEventListener('click', (e) => {
         e.stopPropagation();
@@ -72,7 +77,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const GITHUB_URL = 'https://github.com/HaythemGaja/StreamFlow-Pro';
     document.getElementById('btn-github').addEventListener('click', (e) => {
         e.stopPropagation();
-        chrome.tabs.create({ url: GITHUB_URL });
+        ignoreRejection(chrome.tabs.create({ url: GITHUB_URL }));
     });
 
     // ---- Small inline toast (replaces alert()) ----
@@ -111,7 +116,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // the top frame (0) when unknown or unreachable.
     function withTargetTab(cb) {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            if (!tabs[0]) { cb(null, 0); return; }
+            if (!tabs || !tabs[0]) { cb(null, 0); return; }
             const tabId = tabs[0].id;
             chrome.runtime.sendMessage({ type: 'GET_TARGET_FRAME', tabId }, (res) => {
                 cb(tabId, (res && Number.isInteger(res.frameId)) ? res.frameId : 0);
@@ -121,16 +126,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function sendToFrame(tabId, frameId, msg) {
         return new Promise((resolve) => {
-            chrome.tabs.sendMessage(tabId, msg, { frameId }, (res) => {
-                if (chrome.runtime.lastError && frameId !== 0) {
-                    // Elected frame is gone (navigation, closed iframe) — retry top frame.
-                    chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }, (res2) => {
-                        resolve(chrome.runtime.lastError ? null : res2);
-                    });
-                } else {
-                    resolve(chrome.runtime.lastError ? null : res);
-                }
-            });
+            // A synchronous throw must resolve null, not reject: callers
+            // (poll, fire-and-forget actions) never catch this promise.
+            try {
+                chrome.tabs.sendMessage(tabId, msg, { frameId }, (res) => {
+                    if (chrome.runtime.lastError && frameId !== 0) {
+                        // Elected frame is gone (navigation, closed iframe) — retry top frame.
+                        try {
+                            chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }, (res2) => {
+                                resolve(chrome.runtime.lastError ? null : res2);
+                            });
+                        } catch (e) { resolve(null); }
+                    } else {
+                        resolve(chrome.runtime.lastError ? null : res);
+                    }
+                });
+            } catch (e) { resolve(null); }
         });
     }
 
@@ -229,7 +240,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // 3. Storage Sync
     const storageKeys = [
         'cs_ad_skipper_enabled', 'cs_playback_speed', 'cs_global_volume',
-        'cs_eq_preset', 'cs_auto_next', 'cs_ambient_glow', 'cs_watch_later'
+        'cs_eq_preset', 'cs_auto_next', 'cs_ambient_glow', 'cs_watch_later',
+        'cs_auto_unmute', 'cs_mini_hud', 'cs_force_high_res'
     ];
 
     chrome.storage.local.get(storageKeys, (localData) => {
@@ -240,10 +252,18 @@ document.addEventListener('DOMContentLoaded', () => {
             if (loadedSpeed !== null) persistentSpeed = loadedSpeed;
             const loadedVolume = validVolume(data.cs_global_volume);
             if (loadedVolume !== null) globalVolume = loadedVolume;
-            if (data.cs_eq_preset) currentEqPreset = data.cs_eq_preset;
+            if (['flat', 'vocal', 'bass', 'night'].includes(data.cs_eq_preset)) currentEqPreset = data.cs_eq_preset;
             if (data.cs_auto_next !== undefined) autoNextEnabled = data.cs_auto_next;
             if (data.cs_ambient_glow !== undefined) ambientGlowEnabled = data.cs_ambient_glow;
-            if (data.cs_watch_later) watchLaterList = data.cs_watch_later;
+            if (data.cs_auto_unmute !== undefined) autoUnmuteEnabled = data.cs_auto_unmute;
+            if (data.cs_mini_hud !== undefined) miniHudEnabled = data.cs_mini_hud;
+            if (data.cs_force_high_res !== undefined) forceHighResEnabled = data.cs_force_high_res;
+            // A corrupt non-array list would crash renderWatchLater; drop
+            // items without a usable URL (title/site/date are coerced at
+            // render time).
+            if (Array.isArray(data.cs_watch_later)) {
+                watchLaterList = data.cs_watch_later.filter(i => i && typeof i.url === 'string' && i.url);
+            }
 
             // Sync UI. Match numerically: String(1.0) is '1', which equals
             // no option value ('1.0') and would blank the select.
@@ -284,9 +304,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 eqPreset: currentEqPreset,
                 autoNextEnabled,
                 ambientGlowEnabled,
-                autoUnmuteEnabled: true,
-                miniHudEnabled: true,
-                forceHighResEnabled: true
+                autoUnmuteEnabled,
+                miniHudEnabled,
+                forceHighResEnabled
             }
         });
     }
@@ -372,14 +392,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const titleEl = document.createElement('div');
             titleEl.className = 'wl-title';
-            titleEl.setAttribute('title', item.title);
-            titleEl.textContent = item.title;
+            titleEl.setAttribute('title', item.title || 'Saved Video');
+            titleEl.textContent = item.title || 'Saved Video';
             el.appendChild(titleEl);
 
             const metaEl = document.createElement('div');
             metaEl.style.cssText = 'font-size:9px; color:#8a92a6; display:flex; justify-content:space-between;';
             const dateEl = document.createElement('span');
-            dateEl.textContent = `📅 ${item.date}`;
+            dateEl.textContent = `📅 ${item.date || ''}`;
             const siteEl = document.createElement('span');
             siteEl.style.cssText = 'color:var(--gmc-blue); font-weight:bold;';
             siteEl.textContent = item.site || 'Web';
@@ -399,11 +419,11 @@ document.addEventListener('DOMContentLoaded', () => {
             actionsEl.appendChild(delBtn);
             el.appendChild(actionsEl);
             el.querySelector('.wl-btn-play').addEventListener('click', () => {
-                chrome.tabs.create({ url: item.url });
+                ignoreRejection(chrome.tabs.create({ url: item.url }));
             });
             el.querySelector('.wl-btn-del').addEventListener('click', () => {
                 watchLaterList = watchLaterList.filter(i => i.id !== item.id);
-                chrome.storage.local.set({ cs_watch_later: watchLaterList });
+                ignoreRejection(chrome.storage.local.set({ cs_watch_later: watchLaterList }));
                 renderWatchLater();
             });
             wlList.appendChild(el);
@@ -414,7 +434,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-save-wl').addEventListener('click', (e) => {
         e.stopPropagation();
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            if (!tabs[0]) return;
+            if (!tabs || !tabs[0]) return;
 
             // Ask the elected frame (where the watched video lives), not
             // blindly frame 0 — same targeting as every other popup command.

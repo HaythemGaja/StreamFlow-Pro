@@ -519,7 +519,7 @@ test('content: EQ preset reaches every connected video', () => {
 });
 
 test('content: rejected sync storage writes do not surface as unhandled', async () => {
-    const { doc, sendToContent } = loadContent({
+    const { doc, sendToContent, timers } = loadContent({
         syncSetImpl: () => Promise.reject(new Error('QUOTA_BYTES_PER_ITEM')),
     });
     const v = makeVideo();
@@ -533,6 +533,7 @@ test('content: rejected sync storage writes do not surface as unhandled', async 
             persistentSpeed: 1.5,
         },
     });
+    timers.tick(600); // sync writes are debounced in the content script
     await assertNoUnhandled('sync quota');
 });
 
@@ -739,6 +740,244 @@ test('static: README does not claim features the code lacks', () => {
     assert.ok(!/10-band/i.test(readme), 'no 10-band EQ claim (code has 2 filters, 4 presets)');
     assert.ok(!/custom tuning/i.test(readme), 'no custom-tuning claim (no such UI)');
     assert.ok(!/autoplay blocking/i.test(readme), 'no autoplay-blocking claim (not implemented)');
+});
+
+// ---------- second pass: content.js ----------
+test('content2: A-B loop with B at or before A does not stick at A', () => {
+    const { doc, keydown } = loadContent();
+    const v = makeVideo({ currentTime: 50 });
+    doc._videos.push(v);
+    keydown({ key: '[', code: 'BracketLeft' }); // A = 50
+    v.currentTime = 10;
+    keydown({ key: ']', code: 'BracketRight' }); // B = 10 <= A: invalid
+    v.currentTime = 60;
+    doc.dispatch('timeupdate', { target: v });
+    assert.equal(v.currentTime, 60); // no snap-back to A for an inactive loop
+    v.currentTime = 55;
+    keydown({ key: ']', code: 'BracketRight' }); // B = 55 > A: valid again
+    v.currentTime = 56;
+    doc.dispatch('timeupdate', { target: v });
+    assert.equal(v.currentTime, 50); // valid loop still wraps to A
+});
+
+test('content2: unknown EQ preset is normalized to flat, not persisted', () => {
+    const { doc, winListeners, sendToContent, storageSets } = loadContent();
+    (winListeners.pointerdown || []).forEach((f) => f({})); // hasUserInteracted
+    const v = makeVideo();
+    doc._videos.push(v);
+    doc.dispatch('play', { target: v }); // connects EQ with flat gains
+    sendToContent({ action: 'UPDATE_SETTINGS', settings: { eqPreset: 'bogus' } });
+    const eqWrites = storageSets.filter(([, o]) => 'cs_eq_preset' in o).map(([, o]) => o.cs_eq_preset);
+    assert.equal(eqWrites.at(-1), 'flat');
+    assert.equal(v.__sfEq.bassFilter.gain.value, 0);
+});
+
+test('content2: ad-restore preserves mute that predates the ad break', () => {
+    const { doc, intervals } = loadContent();
+    const adTick = intervals.find((i) => i.ms === 500).cb;
+    const wasMuted = makeVideo({ muted: true, currentSrc: 'https://cdn.example.com/ad/clip.mp4' });
+    wasMuted.dataset.sfUserMuted = 'true';
+    const wasLoud = makeVideo({ muted: false, currentSrc: 'https://cdn.example.com/ad/clip.mp4' });
+    doc._videos.push(wasMuted, wasLoud);
+    adTick();
+    assert.equal(wasMuted.dataset.sfIsAd, 'true');
+    assert.equal(wasMuted.playbackRate, 16);
+    wasMuted.currentSrc = 'https://cdn.example.com/movie.mp4';
+    wasLoud.currentSrc = 'https://cdn.example.com/movie.mp4';
+    adTick();
+    assert.equal(wasMuted.muted, true); // pre-ad user mute survives the break
+    assert.equal(wasMuted.playbackRate, 1);
+    assert.equal(wasLoud.muted, false); // control: unmuted stays unmuted
+});
+
+test('content2: hotkey guard respects a focused button', () => {
+    const { doc, keydown } = loadContent();
+    const v = makeVideo({ paused: true });
+    doc._videos.push(v);
+    doc.activeElement = new FakeEl('button');
+    keydown({ key: ' ', code: 'Space' });
+    assert.equal(v.paused, true); // Space belongs to the focused control
+    doc.activeElement = new FakeEl('body');
+    keydown({ key: ' ', code: 'Space' });
+    assert.equal(v.paused, false); // control: body focus still toggles
+});
+
+test('content2: Ctrl/Meta+F and Ctrl+Space are not hijacked', () => {
+    const { doc, keydown } = loadContent();
+    const parent = new FakeEl('div');
+    let enterCalls = 0;
+    parent.requestFullscreen = () => { enterCalls++; return Promise.resolve(); };
+    const v = makeVideo({ paused: true });
+    v.parentElement = parent;
+    doc._videos.push(v);
+    keydown({ key: 'f', code: 'KeyF', ctrlKey: true });
+    assert.equal(enterCalls, 0);
+    keydown({ key: ' ', code: 'Space', ctrlKey: true });
+    assert.equal(v.paused, true);
+    keydown({ key: 'f', code: 'KeyF' });
+    assert.equal(enterCalls, 1); // control: plain F still toggles
+});
+
+test('content2: rejected AudioContext.resume() is handled', async () => {
+    const orig = MockAudioContext.prototype.resume;
+    let resumeCalls = 0;
+    MockAudioContext.prototype.resume = () => { resumeCalls++; return Promise.reject(new Error('resume denied')); };
+    try {
+        const { doc, winListeners, sandbox } = loadContent();
+        // initAudioEqualizer only calls resume() when the context starts
+        // suspended, so the fake context must start that way.
+        sandbox.AudioContext = class extends MockAudioContext {
+            constructor() { super(); this.state = 'suspended'; }
+        };
+        (winListeners.pointerdown || []).forEach((f) => f({}));
+        const v = makeVideo();
+        doc._videos.push(v);
+        unhandled.length = 0;
+        doc.dispatch('play', { target: v });
+        assert.equal(resumeCalls, 1); // prove resume() really ran
+        await assertNoUnhandled('audio resume');
+    } finally {
+        MockAudioContext.prototype.resume = orig;
+    }
+});
+
+test('content2: TOGGLE_PLAY handles a synchronous play() throw', () => {
+    const { doc, sendToContent } = loadContent();
+    const v = makeVideo({ paused: true });
+    v.play = () => { throw new Error('sync play boom'); };
+    doc._videos.push(v);
+    const r = sendToContent({ action: 'TOGGLE_PLAY' });
+    assert.deepEqual(r.responses, [{ paused: true }]);
+    assert.equal(r.ret, false);
+});
+
+test('content2: rapid speed hotkeys coalesce sync writes into one', () => {
+    const { doc, keydown, timers, storageSets } = loadContent();
+    const v = makeVideo();
+    doc._videos.push(v);
+    for (let i = 0; i < 3; i++) keydown({ key: '+', code: 'Equal', shiftKey: true });
+    const syncSpeed = () => storageSets.filter(([k, o]) => k === 'sync' && 'cs_playback_speed' in o);
+    assert.equal(syncSpeed().length, 0); // sync write still pending (local is instant)
+    timers.tick(600);
+    assert.equal(syncSpeed().length, 1);
+    assert.equal(syncSpeed()[0][1].cs_playback_speed, 1.75);
+});
+
+// ---------- second pass: popup.js ----------
+test('popup2: unknown stored EQ preset falls back to flat, not a blank select', () => {
+    const bogus = loadPopup({ local: { cs_eq_preset: 'bogus' } });
+    assert.equal(bogus.el('eq-select').value, 'flat');
+    const vocal = loadPopup({ local: { cs_eq_preset: 'vocal' } });
+    assert.equal(vocal.el('eq-select').value, 'vocal'); // control
+});
+
+test('popup2: non-array stored Watch Later list cannot crash the popup', () => {
+    const { el } = loadPopup({ local: { cs_watch_later: 'junk-string' } });
+    assert.equal(el('wl-count').innerText, '0');
+});
+
+test('popup2: junk Watch Later items are dropped, real items survive', () => {
+    const { el } = loadPopup({
+        local: {
+            cs_watch_later: [
+                {},
+                null,
+                { id: 5, title: 'Real One', url: 'https://example.com/real', site: 'Ex', date: '1/2/2026' },
+                { id: 6, title: 'No URL here' },
+            ],
+        },
+    });
+    assert.equal(el('wl-count').innerText, '1');
+    let title = null;
+    walkAll(el('wl-list'), (n) => { if (n._classes.has('wl-title')) title = n; });
+    assert.ok(title, 'valid item rendered');
+    assert.equal(title.textContent, 'Real One');
+});
+
+test('popup2: undefined tabs from tabs.query cannot throw in poll or Save', async () => {
+    const p1 = loadPopup();
+    p1.sandbox.chrome.tabs.query = (q, cb) => cb(undefined);
+    assert.doesNotThrow(() => p1.intervals[0].cb());
+    await flushMicro();
+    const p2 = loadPopup();
+    p2.sandbox.chrome.tabs.query = (q, cb) => cb(undefined);
+    assert.doesNotThrow(() => p2.click('btn-save-wl'));
+});
+
+test('popup2: stored auto-unmute/mini-HUD/force-HD survive a popup settings save', () => {
+    const stored = loadPopup({ local: { cs_mini_hud: false, cs_auto_unmute: false, cs_force_high_res: false } });
+    stored.click('toggle-adskipper');
+    const msg = stored.updateSettingsCalls()[0].msg.settings;
+    assert.equal(msg.miniHudEnabled, false);
+    assert.equal(msg.autoUnmuteEnabled, false);
+    assert.equal(msg.forceHighResEnabled, false);
+    const dflt = loadPopup();
+    dflt.click('toggle-adskipper');
+    const dmsg = dflt.updateSettingsCalls()[0].msg.settings;
+    assert.equal(dmsg.miniHudEnabled, true); // control: defaults unchanged
+});
+
+test('popup2: tabs.create and Watch Later delete-write rejections are handled', async () => {
+    const p = loadPopup({
+        local: { cs_watch_later: [{ id: 1, title: 'T', url: 'https://example.com/v', site: 'Ex', date: 'd' }] },
+    });
+    p.sandbox.chrome.tabs.create = () => Promise.reject(new Error('invalid url'));
+    p.sandbox.chrome.storage.local.set = () => Promise.reject(new Error('quota'));
+    unhandled.length = 0;
+    p.click('btn-donate');
+    let playBtn = null;
+    let delBtn = null;
+    walkAll(p.el('wl-list'), (n) => {
+        if (n._classes.has('wl-btn-play')) playBtn = n;
+        if (n._classes.has('wl-btn-del')) delBtn = n;
+    });
+    assert.ok(playBtn && delBtn, 'WL buttons rendered');
+    playBtn.listeners.click[0]({ stopPropagation() {} });
+    delBtn.listeners.click[0]({ stopPropagation() {} });
+    await assertNoUnhandled('tabs.create + WL delete write');
+});
+
+test('popup2: synchronous tabs.sendMessage throw does not wedge polling', async () => {
+    const media = { hasVideo: true, hostname: 'example.com', title: 'T2', paused: true, currentTime: 0, duration: 100 };
+    const p = loadPopup({ media });
+    await flushMicro();
+    assert.equal(p.el('gmc-title').innerText, 'T2');
+    const orig = p.sandbox.chrome.tabs.sendMessage;
+    p.sandbox.chrome.tabs.sendMessage = () => { throw new Error('sync send boom'); };
+    unhandled.length = 0;
+    p.intervals[0].cb();
+    await flushMicro();
+    await assertNoUnhandled('sendToFrame sync throw');
+    p.sandbox.chrome.tabs.sendMessage = orig;
+    p.intervals[0].cb(); // poll flag must have cleared despite the throw
+    await flushMicro();
+    assert.equal(p.el('gmc-title').innerText, 'T2');
+});
+
+// ---------- second pass: static pins ----------
+test('static2: every getElementById in popup.js exists in popup.html (or is created)', () => {
+    const html = read('popup.html');
+    const htmlIds = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
+    const jsIds = new Set([...read('popup.js').matchAll(/getElementById\('([^']+)'\)/g)].map((m) => m[1]));
+    // sf-popup-toast is created dynamically by popupToast() when absent.
+    for (const id of jsIds) assert.ok(htmlIds.has(id) || id === 'sf-popup-toast', `missing #${id}`);
+});
+
+test('static2: no network egress calls in background, content, or popup scripts', () => {
+    for (const f of ['background.js', 'content.js', 'popup.js']) {
+        assert.ok(!/\bfetch\s*\(|XMLHttpRequest|\bWebSocket\b|sendBeacon|\bEventSource\b|importScripts/.test(read(f)), `${f} must not call the network`);
+    }
+});
+
+test('static2: icon PNG dimensions match their filenames and the manifest', () => {
+    const manifest = JSON.parse(read('manifest.json'));
+    for (const n of [16, 32, 48, 128]) {
+        const buf = fs.readFileSync(path.join(ROOT, 'icons', `icon${n}.png`));
+        assert.equal(buf.subarray(1, 4).toString(), 'PNG');
+        assert.equal(buf.readUInt32BE(16), n, `icon${n} width`);
+        assert.equal(buf.readUInt32BE(20), n, `icon${n} height`);
+        assert.equal(manifest.icons[String(n)], `icons/icon${n}.png`);
+    }
 });
 
 

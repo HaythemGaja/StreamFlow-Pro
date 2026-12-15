@@ -980,5 +980,31 @@ test('static2: icon PNG dimensions match their filenames and the manifest', () =
     }
 });
 
+// ---------- third pass: buildability, README accuracy, security ----------
+test('pass3: manifest name and description fit documented Chrome limits (45/132)', () => {
+    const manifest = JSON.parse(read('manifest.json'));
+    assert.ok(manifest.name.length <= 45, `name is ${manifest.name.length} chars (limit 45)`);
+    assert.ok(manifest.description.length <= 132, `description is ${manifest.description.length} chars (limit 132)`);
+});
+
+test('pass3: README privacy section matches storage.sync and title-poll behavior', () => {
+    const readme = read('README.md');
+    // Settings are written to chrome.storage.sync (content.js saveSetting,
+    // popup.js saveSettings), so "nothing is uploaded anywhere" overclaims.
+    assert.ok(!/nothing is uploaded anywhere/i.test(readme), 'absolute no-upload claim must go (sync writes exist)');
+    assert.ok(/own sync/i.test(readme), 'README must disclose Chrome sync for settings');
+    // GET_MEDIA_STATUS returns the page title on every popup poll for
+    // display, not only for Watch Later labels.
+    assert.ok(!/only to label Watch Later/i.test(readme), 'title is also read for popup display on every poll');
+});
+
+test('pass3: manifest exposes nothing to web pages or other extensions by default', () => {
+    const manifest = JSON.parse(read('manifest.json'));
+    // Absence is the safe MV3 default: pages and other extensions cannot
+    // message this extension or fetch its files unless these are declared.
+    assert.equal(manifest.externally_connectable, undefined);
+    assert.equal(manifest.web_accessible_resources, undefined);
+});
+
 
 

@@ -434,3 +434,123 @@ footnote literally true).
 - The sync debounce (fix 37) is pinned with fake timers; real
   `chrome.storage.sync` quota timing was not exercised.
 
+---
+
+# CHANGES-EMBER — third pass (targeted: buildability, README, security)
+
+Scope: only the three themed areas were audited. Clean-checkout
+buildability, README accuracy, and security (credential storage,
+exported components, network surface). Pass 1+2 items 1–43 and
+F1–F16 were not redone. Only `manifest.json`, `README.md`, and
+`tests/ember.test.js` changed. No code behavior changed. Nothing was
+removed. No commit, push, or remote was touched. No emulator or
+browser was started.
+
+## Verification (exact, this machine)
+
+- Baseline re-run at pass start: **49 passed, 0 failed** (the
+  pass-2 suite as left).
+- Clean-checkout simulation: the tree was copied to a fresh
+  directory (`/tmp/sf-clean`, no `node_modules`, no prior state) and
+  the suite re-run there. Every file referenced by `manifest.json`
+  (`background.js`, `content.js`, `popup.html`, the four icons) and
+  `popup.js` from `popup.html` exists; manifest parses as JSON;
+  `node --check` passes on all three scripts. Load-unpacked per the
+  README works from a bare copy; there is no build step to run
+  (plain unpacked MV3 extension, tests use Node built-ins only).
+- 3 tests were added to `tests/ember.test.js` (52 total): 2 pinning
+  the fixes below, 1 pinning a verified-sound security fact.
+- Before fixes (new tests against pass-2 code): **52 tests, 50
+  passed, 2 failed** — all 49 prior tests and the security pin
+  passed; both fix-pinning tests failed.
+- After fixes: **52 passed, 0 failed**, in the repo and again in a
+  refreshed clean copy. `node --check` on `background.js`,
+  `content.js`, `popup.js`: OK.
+
+## Fixes applied (numbering continues from pass 2)
+
+44. **Manifest description exceeded Chrome's 132-character limit.**
+    `description` measured 136 characters (name is 34 of the
+    documented 45 limit). Chrome's manifest limits are name ≤45
+    and description ≤132, so the README's Web Store preparation
+    would hit the over-length description at publish. The word
+    "Universal" was dropped (136 → 126 characters); no meaning
+    changed. Pinned by a static length test.
+45. **README Privacy bullets contradicted the code.** (a) "All
+    settings are stored locally — nothing is uploaded anywhere"
+    was false: settings are written to `chrome.storage.sync`
+    (`content.js` `saveSetting`, `popup.js` `saveSettings`), which
+    replicates off-device via the user's own Chrome sync when on.
+    Restated: settings live in `chrome.storage`, speed/volume/
+    toggles follow Chrome's own sync when enabled, and the
+    extension itself has no server and uploads nothing. (b) "reads
+    … the page title (only to label Watch Later entries)" was
+    false: `GET_MEDIA_STATUS` returns the title on every 500 ms
+    popup poll for display. Restated to "shown in the popup and
+    used to label Watch Later entries", and the closing claim
+    scoped to page data, which does stay local (Watch Later writes
+    go to `storage.local` only). Pinned by a static test.
+
+## Verified sound this pass (unchanged; one new pin)
+
+- **Credentials:** none exist to store. No password/token/secret
+  handling anywhere; no web storage or cookies. `chrome.storage`
+  keys are settings (booleans, speed/volume numbers, EQ preset)
+  plus `cs_watch_later` (title/url/site/date), and Watch Later is
+  written to local storage only — never synced.
+- **Exported surface:** no `externally_connectable` and no
+  `web_accessible_resources` are declared (new static pin), so web
+  pages and other extensions cannot message this extension or
+  fetch its files. No `postMessage`/`connect` bridges; the content
+  script is an isolated-world IIFE; MV3 default page CSP is not
+  weakened by any manifest override. Message listeners are
+  reachable only from the extension's own pages, and the
+  background registry already validates `sender.tab.id`/`frameId`
+  (fix 2).
+- **Network:** no `fetch`, XHR, WebSocket, beacon, EventSource, or
+  `Image` beacon in any script (pass-2 pin re-verified). The only
+  URLs are the Ko-fi and GitHub constants opened with
+  `tabs.create` on user click, matching the README links.
+  Screenshots download locally; nothing else leaves the browser.
+- **Remaining `innerHTML` sinks** are static templates, a static
+  ternary, or the finite-clamped numeric speed (`content.js`
+  glow/HUD/play-icon, popup empty-queue placeholder). Page-
+  controlled strings reach the DOM via `textContent`/`innerText`.
+- **README restated-check:** version badge (2.8.5), feature list,
+  shortcut table, install steps, donate/GitHub links, and license
+  line were rechecked against code and manifest and hold.
+
+## Found, not fixed (new; mechanism included)
+
+- **F17. No `LICENSE` file.** The README states MIT, but the tree
+  has no license file, so GitHub reports no license and reusers
+  must rely on the README sentence alone. Not fixed: the copyright
+  holder line is the owner's to choose, and inventing legal text
+  blind would be worse than the gap.
+- **F18. Store packaging includes dev files.** The repo root holds
+  `tests/` and this file beside the extension files. Load-unpacked
+  ignores extras (verified above), but a Web Store zip made from
+  the whole folder would ship the test harness (no secrets; bloat
+  and confusion only). Owner packaging step: exclude `tests/` and
+  `CHANGES-EMBER.md` from the upload zip. No code change applies.
+
+## Removals and additions (disclosed)
+
+- Removals: none. One word ("Universal") left the manifest
+  description; two README Privacy bullets were restated (fix 45).
+- Additions: 3 tests in the existing harness file; this section.
+  No new files, no new dependencies.
+
+## Unverified, plainly
+
+- Still no real-browser run: load-unpacked, store upload, sync
+  replication, and extension-page CSP behavior were not driven in
+  Chrome. Buildability evidence is the clean-copy simulation,
+  syntax/JSON checks, and reference inventory quoted above.
+- The 132-character limit is taken from Chrome's documented
+  manifest limits (name ≤45, description ≤132), corroborated
+  against multiple references; the store dashboard itself was not
+  exercised.
+- Pass 1+2 unverified items (live-site behavior, PiP/fullscreen,
+  service-worker lifetime, F1–F16) remain unverified and open.
+

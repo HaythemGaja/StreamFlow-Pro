@@ -56,9 +56,9 @@
 
 StreamFlow Pro respects your privacy:
 
-- All settings are stored **locally** in your browser (`chrome.storage`) — nothing is uploaded anywhere
+- All settings are stored in your browser (`chrome.storage`). Speed, volume, and toggle settings also follow you across devices via Chrome's own sync when it is on — the extension itself has no server and uploads nothing
 - No accounts, no tracking, no analytics
-- The extension only activates its video controls on pages you visit; it reads video elements and the page title (only to label Watch Later entries) — nothing leaves your browser
+- The extension only activates its video controls on pages you visit; it reads video elements and the page title (shown in the popup and used to label Watch Later entries) — nothing about the pages you visit leaves your browser
 
 ## ☕ Support the project
 

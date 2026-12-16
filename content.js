@@ -143,9 +143,17 @@
         return best;
     }
 
-    function isAdVideo(v) {
+    // The page-level ad flag is identical for every video in a frame, so
+    // polling passes compute it once and pass it in (isAdVideo(v, pageAd))
+    // instead of re-querying the DOM once per video per tick. Single-video
+    // callers omit it and get a fresh query, as before.
+    function pageHasAd() {
+        return !!document.querySelector('.ad-showing, .ytp-ad-player-overlay, .ad-interrupting');
+    }
+    function isAdVideo(v, pageAd) {
         if (!v) return false;
-        if (document.querySelector('.ad-showing, .ytp-ad-player-overlay, .ad-interrupting')) return true;
+        if (pageAd === undefined) pageAd = pageHasAd();
+        if (pageAd) return true;
         const adContainer = v.closest('.ad-container, [class*="video-ad"], [id*="player_ad"], [class*="vast-"], [class*="ima-"], .jw-ad, .vjs-ad');
         if (adContainer) return true;
         const src = (v.currentSrc || v.src || '').toLowerCase();
@@ -155,8 +163,9 @@
     // 1. Playback Persistence
     function enforcePersistentMedia() {
         const vids = getAllVideos();
+        const pageAd = vids.length ? pageHasAd() : false;
         vids.forEach(v => {
-            if (!isAdVideo(v)) {
+            if (!isAdVideo(v, pageAd)) {
                 if (v.playbackRate !== persistentSpeed) v.playbackRate = persistentSpeed;
                 if (Math.abs(v.volume - globalVolume) > 0.05) v.volume = globalVolume;
             }
@@ -403,6 +412,22 @@
     }
 
     // 6. Upper-Center HUD
+    // Scroll/resize/mousemove fire many times per frame, and each pass
+    // scans every <video> and reads its rect. Coalesce to one pass per
+    // animation frame; the end state is identical, the event storm is not.
+    let hudRafId = null;
+    let hudRafVid = null;
+    function scheduleHudReposition(vid) {
+        if (vid) hudRafVid = vid;
+        if (hudRafId !== null) return;
+        hudRafId = requestAnimationFrame(() => {
+            hudRafId = null;
+            const v = hudRafVid || getActiveVideo();
+            hudRafVid = null;
+            if (v) positionHudUpperCenter(v);
+        });
+    }
+
     function positionHudUpperCenter(vid) {
         const hud = document.getElementById('streamflow-upper-center-hud');
         if (!hud || !vid) return;
@@ -517,6 +542,11 @@
                 </button>
             `;
 
+            // HUD buttons carry inline outline:none; give keyboard focus a ring.
+            const hudFocusStyle = document.createElement('style');
+            hudFocusStyle.textContent = '.sf-hud-btn:focus-visible{outline:2px solid #00f2fe !important;outline-offset:2px;}';
+            hud.appendChild(hudFocusStyle);
+
             hud.addEventListener('mouseenter', () => showUpperCenterHud(false));
             hud.addEventListener('mouseleave', () => showUpperCenterHud(true));
 
@@ -584,7 +614,7 @@
         if (container && !container.__sfHoverAttached) {
             container.__sfHoverAttached = true;
             container.addEventListener('mousemove', () => {
-                positionHudUpperCenter(vid);
+                scheduleHudReposition(vid);
                 showUpperCenterHud(true);
             });
             container.addEventListener('mouseenter', () => {
@@ -597,37 +627,36 @@
         updateMiniHudPlayState();
     }
 
-    window.addEventListener('resize', () => {
-        const v = getActiveVideo();
-        if (v) positionHudUpperCenter(v);
-    });
-    window.addEventListener('scroll', () => {
-        const v = getActiveVideo();
-        if (v) positionHudUpperCenter(v);
-    }, true);
+    window.addEventListener('resize', () => scheduleHudReposition());
+    window.addEventListener('scroll', () => scheduleHudReposition(), true);
 
     // 7. Ad-Skipper
+    const SKIP_SELECTORS = [
+        '.ytp-ad-skip-button', '.ytp-ad-skip-button-modern', '.ytp-skip-ad-button',
+        'button.ytp-ad-skip-button-modern', '.ytp-ad-skip-button-container button',
+        '[id^="skip-button"] button', '[aria-label*="Skip Ad" i]', '.videoAdUiSkipButton',
+        '.ytp-ad-overlay-close-button', '.ytp-ad-preview-container', '.jw-skip', '.vast-skip-button'
+    ];
     setInterval(() => {
         if (!adSkipperEnabled) return;
 
-        const skipSelectors = [
-            '.ytp-ad-skip-button', '.ytp-ad-skip-button-modern', '.ytp-skip-ad-button', 
-            'button.ytp-ad-skip-button-modern', '.ytp-ad-skip-button-container button',
-            '[id^="skip-button"] button', '[aria-label*="Skip Ad" i]', '.videoAdUiSkipButton', 
-            '.ytp-ad-overlay-close-button', '.ytp-ad-preview-container', '.jw-skip', '.vast-skip-button'
-        ];
-        
-        skipSelectors.forEach(s => {
+        // No <video> in this frame: no ad to skip or speed up. One scan
+        // per tick replaces the twelve skip-selector scans (frames with
+        // no video are the common case under all_frames <all_urls>).
+        const vids = getAllVideos();
+        if (vids.length === 0) return;
+        const pageAd = pageHasAd();
+
+        SKIP_SELECTORS.forEach(s => {
             document.querySelectorAll(s).forEach(btn => {
                 if (btn && btn.offsetParent !== null) {
                     try { btn.click(); } catch(e) {}
                 }
             });
         });
-        
-        const vids = getAllVideos();
+
         vids.forEach(v => {
-            if (isAdVideo(v)) {
+            if (isAdVideo(v, pageAd)) {
                 // Snapshot the pre-ad mute on the first ad tick (before
                 // forcing mute) so restore does not unmute a user-muted
                 // video when the break ends.
@@ -652,8 +681,9 @@
         if (!userActive) return;
 
         const vids = getAllVideos();
+        const pageAd = vids.length ? pageHasAd() : false;
         vids.forEach(v => {
-            if (!isAdVideo(v) && !v.dataset.sfIsAd && v.dataset.sfUserMuted !== 'true' && v.muted) {
+            if (!isAdVideo(v, pageAd) && !v.dataset.sfIsAd && v.dataset.sfUserMuted !== 'true' && v.muted) {
                 try {
                     v.muted = false;
                     v.volume = globalVolume;
@@ -667,7 +697,8 @@
         if (!autoNextEnabled) return;
         if (e.target && e.target.tagName === 'VIDEO' && !isAdVideo(e.target)) {
             const wasInPiP = document.pictureInPictureElement === e.target;
-            const vids = getAllVideos().filter(v => !isAdVideo(v));
+            const pageAd = pageHasAd();
+            const vids = getAllVideos().filter(v => !isAdVideo(v, pageAd));
             const currentIdx = vids.indexOf(e.target);
 
             if (currentIdx !== -1 && currentIdx + 1 < vids.length) {

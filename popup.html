@@ -123,6 +123,13 @@
         }
         .btn-action-small:hover { border-color: var(--gmc-blue); color: var(--gmc-blue); }
 
+        /* Keyboard focus must stay visible where outline:none removed it. */
+        select:focus-visible, input[type="range"]:focus-visible,
+        .card-speed-select:focus-visible, .gmc-switch:focus-visible,
+        #row-wl-toggle:focus-visible {
+            outline: 2px solid var(--gmc-blue); outline-offset: 2px;
+        }
+
         /* Watch Later Drawer */
         #wl-container { display: none; flex-direction: column; gap: 8px; padding: 10px 0 4px 0; border-top: 1px solid var(--border-color); }
         #wl-container.open { display: flex; }
@@ -195,7 +202,7 @@
             
             <div class="gmc-timeline-container">
                 <span id="time-current" class="time-badge">0:00</span>
-                <input type="range" id="gmc-scrubber" class="gmc-scrub-slider" min="0" max="100" value="0">
+                <input type="range" id="gmc-scrubber" class="gmc-scrub-slider" min="0" max="100" value="0" aria-label="Seek">
                 <span id="time-duration" class="time-badge">0:00</span>
             </div>
 
@@ -218,7 +225,7 @@
                 </div>
                 <span>Turbo Ad-Skipper (16x + Mute)</span>
             </div>
-            <div id="toggle-adskipper" class="gmc-switch active"></div>
+            <div id="toggle-adskipper" class="gmc-switch active" tabindex="0" role="switch" aria-checked="true" aria-label="Turbo Ad-Skipper"></div>
         </div>
 
         <!-- Global Volume Row -->
@@ -229,7 +236,7 @@
                 </div>
                 <span>Global Volume (<span id="volume-val" style="color:var(--gmc-blue);">100%</span>)</span>
             </div>
-            <input type="range" id="volume-slider" min="0" max="100" step="5" value="100" style="width:125px; accent-color:var(--gmc-blue);">
+            <input type="range" id="volume-slider" min="0" max="100" step="5" value="100" style="width:125px; accent-color:var(--gmc-blue);" aria-label="Volume">
         </div>
 
         <!-- Audio EQ Preset Row -->
@@ -240,7 +247,7 @@
                 </div>
                 <span>Audio Equalizer</span>
             </div>
-            <select id="eq-select" style="color:var(--accent-gold);">
+            <select id="eq-select" style="color:var(--accent-gold);" aria-label="Audio Equalizer">
                 <option value="flat" selected>Flat (Default)</option>
                 <option value="vocal">Vocal Clarity</option>
                 <option value="bass">Bass Boost</option>
@@ -286,7 +293,7 @@
                 </div>
                 <span>Auto-Play Next Video</span>
             </div>
-            <div id="toggle-autonext" class="gmc-switch active"></div>
+            <div id="toggle-autonext" class="gmc-switch active" tabindex="0" role="switch" aria-checked="true" aria-label="Auto-Play Next Video"></div>
         </div>
 
         <!-- Ambient Video Glow Row -->
@@ -297,11 +304,11 @@
                 </div>
                 <span>Ambient Video Glow</span>
             </div>
-            <div id="toggle-ambient" class="gmc-switch"></div>
+            <div id="toggle-ambient" class="gmc-switch" tabindex="0" role="switch" aria-checked="false" aria-label="Ambient Video Glow"></div>
         </div>
 
         <!-- Watch Later Queue Row -->
-        <div class="gmc-list-row" id="row-wl-toggle" style="cursor:pointer;">
+        <div class="gmc-list-row" id="row-wl-toggle" style="cursor:pointer;" tabindex="0" role="button" aria-expanded="false">
             <div class="gmc-row-label">
                 <div class="gmc-row-icon" style="color:var(--accent-gold);">
                     <svg viewBox="0 0 24 24"><path d="M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z"/></svg>

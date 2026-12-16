@@ -554,3 +554,241 @@ browser was started.
 - Pass 1+2 unverified items (live-site behavior, PiP/fullscreen,
   service-worker lifetime, F1–F16) remain unverified and open.
 
+---
+
+# CHANGES-EMBER — fourth pass (targeted: performance, accessibility)
+
+Scope: only the two themed areas, and only items that clear the plan
+bar — measurable waste, or controls a keyboard/screen-reader user
+cannot reach or announce. Pass 1–3 items 1–45 were not redone. F13 is
+closed by fix 49; F8 is narrowed by fixes 46–48 and remains open (see
+below). Only `content.js`, `popup.js`, `popup.html`, and
+`tests/ember.test.js` changed. `background.js`, `manifest.json`,
+`README.md`, and the icons were untouched. No redesign, no new
+feature, no layout or content change. Nothing was removed. No commit,
+push, or remote was touched. No emulator or browser was started.
+
+## Verification (exact, this machine)
+
+- Baseline re-run at pass start: **52 passed, 0 failed**.
+- 13 tests were added to `tests/ember.test.js` (65 total): 11 pinning
+  the fixes below, 1 control (skip buttons still clicked when a video
+  is present), 1 pinning a verified-sound contrast fact.
+- Before fixes (new tests against pass-3 code): **65 tests, 54
+  passed, 11 failed**. The measured waste, as asserted: one
+  video-less ad-skipper tick ran 13 `querySelectorAll` calls (the 12
+  skip selectors, then `video`); the page-ad query ran once per video
+  per polling pass (3 queries for 3 videos); 20 scroll events caused
+  20 video scans before any frame ran; 30 mousemove events caused 30
+  rect reads. The control and contrast tests passed before fixes, as
+  designed.
+- After fixes: **65 passed, 0 failed**, in the repo and again in a
+  clean copy (bare tree copied to `.clean4/` inside the workspace,
+  suite re-run, copy removed). A first clean-copy attempt under
+  `/tmp` failed with `Disk quota exceeded` on this machine; stated
+  plainly, not worked around silently. `node --check` on
+  `background.js`, `content.js`, `popup.js`: OK.
+- One harness addition (test-only): the `loadContent` sandbox gained
+  a `requestAnimationFrame`/`cancelAnimationFrame` stub (queued
+  callbacks plus a `flushRaf` helper) so frame coalescing can be
+  counted. No production code changed for it.
+- No build command exists (plain unpacked MV3 extension, tests use
+  Node built-ins only), so no build was run.
+
+## Fixes applied (numbering continues from pass 3)
+
+### `content.js` — performance
+
+46. **Ad-skipper scanned a video-less frame thirteen times per tick.**
+    Every 500 ms tick in every frame (`all_frames`, `<all_urls>`)
+    ran all 12 skip selectors plus a `video` scan — up to 1,560
+    empty DOM queries per minute per video-less frame. The tick now
+    scans for videos first and returns when there are none (1 query
+    per tick); the selector list is hoisted to a single constant
+    instead of being rebuilt per tick. With a video present, the
+    same selectors are clicked exactly as before (control test).
+    Trade-off, disclosed: the video scan now precedes the skip
+    clicks, so a click that removes/swaps the ad video is reflected
+    in rate/mute handling on the next tick (≤500 ms later); and a
+    skip button rendered before any `<video>` element waits for the
+    element to appear (≤500 ms).
+47. **Page-ad state was re-queried once per video per pass.**
+    `isAdVideo` ran `document.querySelector('.ad-showing, …')` on
+    every call, so the persistence (1 s), ad-skipper (0.5 s), and
+    auto-unmute (1 s) passes each paid one DOM query per video —
+    4n queries/sec on an n-video page, all returning the identical
+    page-wide answer. `pageHasAd()` is now computed once per pass
+    and passed in (`isAdVideo(v, pageAd)`); single-video callers
+    (event handlers) omit it and query fresh, as before. Measured:
+    1 query per pass at 3 videos (was 3), with the ad-state control
+    (page-level ad still marks every video) passing. Trade-off,
+    disclosed: a page-ad flip mid-pass is seen by later videos only
+    on the next pass (≤1 s), where before it could be seen within
+    the same pass.
+48. **Scroll/resize/mousemove repositioned the HUD per event.**
+    The window scroll (capture) and resize handlers, and the video
+    container's mousemove handler, each ran `getActiveVideo()` (a
+    full `<video>` scan plus a `getBoundingClientRect()` per ready
+    video) and a rect read on every event — scroll and mousemove
+    fire far more often than frames. All three now go through
+    `scheduleHudReposition`, which coalesces to one pass per
+    `requestAnimationFrame` (a hovered video is remembered across
+    the frame; scroll/resize resolve the active video at frame
+    time). Measured: 20 scroll events = 1 scan per frame (was 20);
+    30 mousemoves = 1 rect read (was 30). End state is identical;
+    positioning lands at most one frame (≤16 ms) after the event.
+    If the document is hidden, rAF pauses and the next
+    scroll/resize/mousemove re-triggers scheduling.
+
+### `popup.html` / `popup.js` — unreachable controls
+
+49. **Settings switches were mouse-only (closes F13).** The three
+    `.gmc-switch` divs had no `tabindex`, role, ARIA state, name, or
+    keyboard handler: unreachable by keyboard and unannounced by
+    screen readers. They now carry `tabindex="0"`, `role="switch"`,
+    an `aria-label`, and an initial `aria-checked` matching their
+    stored defaults in the HTML. `syncSwitch()` keeps
+    `aria-checked` in step with the `.active` class on load and on
+    every toggle (mouse or keyboard), and `bindSwitch()` runs the
+    existing toggle handler on Enter/Space (`preventDefault` stops
+    Space scrolling). Click behavior, save flow, and defaults are
+    unchanged; tests pin keyboard toggling, unrelated-key no-ops,
+    and a stored-off switch loading unchecked.
+50. **Watch Later drawer could only be opened by mouse.** The
+    `#row-wl-toggle` row was a click-only div, and the drawer items'
+    Play/Delete buttons sit under `display:none` until it opens —
+    so keyboard users could not reach the drawer or its items at
+    all. The row now has `tabindex="0"`, `role="button"`, and
+    `aria-expanded="false"`; Enter/Space on the row itself toggles
+    it (keys targeted at the inner Save button are ignored by the
+    row handler, so the button keeps its own keys). All three open
+    paths (row click, row keyboard, Save Video success/duplicate)
+    now write through one `setWlOpen()` helper, so `aria-expanded`
+    cannot drift from the `.open` class. Markup structure is
+    unchanged; the row still wraps the Save button as before.
+51. **Keyboard focus was invisible.** `popup.html` removed outlines
+    on the speed select (`outline:none`) and on every
+    `select`/`input[type=range]` with no `:focus-visible`
+    replacement anywhere in the repo, and all seven HUD buttons
+    carry inline `outline:none`. A `:focus-visible` ring (2px,
+    existing `--gmc-blue`) now covers popup selects, range inputs,
+    switches, and the drawer row; the content script injects one
+    `.sf-hud-btn:focus-visible` rule when it creates the HUD.
+    Mouse appearance is unchanged.
+52. **Controls with no accessible name.** The scrub slider, volume
+    slider, and EQ select had no `<label>`, `title`, or
+    `aria-label` (announced as unnamed sliders/comboboxes). They now
+    carry `aria-label="Seek"`, `aria-label="Volume"`, and
+    `aria-label="Audio Equalizer"` in the HTML. Two dynamic names
+    were also fixed where a static name cannot convey state: the
+    play/pause button's `aria-label` now follows playback state
+    (`Play`/`Pause`, set in `setPlayIcon` beside the icon swap), and
+    each Watch Later delete button (text `✕`) is labelled
+    `Remove <title> from Watch Later`. Icon-only buttons that
+    already carry `title` attributes were left as-is (see Verified
+    sound).
+
+## Found, not fixed (mechanism included)
+
+- **F8 (restated, narrowed, still open).** The three per-frame
+  intervals still wake every frame (persistence 1 s, ad-skipper
+  0.5 s, auto-unmute 1 s), including frames with no video — the
+  timer wakeups themselves are unchanged. What changed is the work
+  per wakeup: video-less ad ticks dropped from 13 DOM queries to 1,
+  the page-ad query from once-per-video to once-per-pass, and
+  scroll/resize/mousemove HUD passes from per-event to per-frame.
+  Removing the timers entirely still needs event/MutationObserver
+  gating, which pass 1 judged a redesign; it remains the place to
+  look if frame wakeups ever show up in a profile.
+- **F19. Toasts are not announced.** `showToast` (content) and
+  `popupToast` (popup) create plain divs with no `role="status"` /
+  `aria-live`, so hotkey feedback (speed/volume/mute) and Save Video
+  errors are visual-only for screen-reader users. Not fixed: a
+  toast is feedback, not a control, so it sits below this pass's
+  stated bar; the fix is one attribute at each creation site when
+  the owner wants it.
+- **F20. Some targets are under the 24px WCAG 2.5.8 minimum.**
+  Measured from the CSS: switches 34×19, popup PiP/close buttons
+  ~22×22 (16px icon + 3px padding), Watch Later Play/Delete under
+  24px tall. Transport buttons (26px), the play circle (46px), and
+  HUD buttons (26–28px) meet it. Enlarging the small ones changes
+  row/header layout, which this pass forbids; left as-is.
+- **F21. Off-state switch track contrast is 1.37:1.**
+  `#3c4043` on the `#292a2d` card is below the 3:1 non-text guidance
+  for component boundaries (WCAG 1.4.11); the white knob and its
+  position still convey state, and `aria-checked` now does too.
+  Recoloring the track is a design-token change, deferred.
+- **F22. Every body keydown pays a video scan.** The hotkey handler
+  calls `getActiveVideo()` (scan + rect per ready video) before
+  checking which key was pressed, so even unhandled keys pay it.
+  Keydown frequency is low and rect reads on a handful of videos are
+  sub-millisecond, while a lazy-evaluation refactor touches every
+  branch of the handler; measured honestly, it did not clear the
+  bar next to fixes 46–48. Recorded, not changed.
+- **F23. Motion ignores `prefers-reduced-motion`.** Popup
+  transitions (play-circle hover scale, switch slide, 0.15–0.2 s)
+  and the HUD's 0.25 s opacity/transform transition run regardless.
+  Short, user-triggered transitions; below this pass's bar (not
+  waste, not an unreachable control). A popup media query would be
+  the smallest form if wanted.
+- **F24. HUD buttons are tabbable while the HUD is invisible.** The
+  HUD sits at `opacity:0`/`pointer-events:none` when idle but its
+  buttons remain in the tab order; a keyboard user can land focus
+  on a button they cannot see until it receives focus. Fix 51 makes
+  the ring visible once focused; gating tabbability on HUD
+  visibility was not done (show/hide is also driven by
+  play/pause state, and every HUD action has a documented hotkey).
+
+## Verified sound this pass (unchanged; one new pin)
+
+- **Text contrast meets WCAG AA everywhere it was measured.**
+  Computed ratios on the popup palette (pinned by a new test):
+  primary text 11.91:1, secondary 5.43:1 on card / 6.18:1 on
+  background, blue 6.81:1, gold 7.63:1, cyan 10.34:1, green 6.83:1,
+  Watch Later meta `#8a92a6` 4.61:1, delete/clear red `#ff5f56`
+  4.80:1 — all ≥4.5:1 for normal text. No color was changed.
+- **Every icon-only button already had a name source.** Transport,
+  PiP, close, GitHub, and all HUD buttons carry `title` attributes,
+  and the speed select carries `title="Playback Speed"`; fix 52
+  only covered controls with no name source at all, plus the two
+  dynamic-state names a static title cannot convey.
+- **Donate row needs no fix.** Its mouse-only row click is redundant
+  with the real Donate `<button>` inside the same row, which
+  keyboard users can already reach and operate.
+- **Earlier performance guards still hold** (tests green, untouched):
+  popup poll skips while in flight (fix 21), volume drag coalesces
+  (fix 20), content sync writes coalesce (fix 37).
+
+## Removals and additions (disclosed)
+
+- Removals: none. No file, feature, row, or line of user-facing
+  content was removed; visible markup, text, and styles are
+  unchanged (new attributes and CSS rules only).
+- Internal replacements: switch click handlers now register through
+  `bindSwitch` (same toggle actions); drawer `.open` writes
+  centralized in `setWlOpen`; skip-selector array hoisted to
+  `SKIP_SELECTORS` (same list, same order); HUD repositioning routed
+  through `scheduleHudReposition`; `isAdVideo` gained an optional
+  per-pass page-ad parameter (default behavior unchanged).
+- Additions: 13 tests and an rAF stub in the existing harness; this
+  section. No new files (the `.clean4` verification copy was removed
+  after its run), no new dependencies.
+
+## Unverified, plainly
+
+- Still no real-browser run: all evidence is the fake-DOM harness,
+  query/rect counting, syntax checks, and static cross-checks.
+  Keyboard operation of the new switches/row (Space/Enter on a
+  focused div in real Chrome), screen-reader announcement of the
+  new names/states, focus-ring rendering, HUD tracking during a
+  real scroll, rAF behavior in hidden/background frames, and
+  ad-skip timing on live players were not driven.
+- The coalescing tests pin scan/rect counts against a stub rAF;
+  they prove one pass per frame, not visual smoothness.
+- The `/tmp` clean-copy attempt failed with `Disk quota exceeded`
+  (see Verification); the workspace-local clean copy is the
+  corroboration actually run.
+- Pass 1–3 unverified items (live-site behavior, PiP/fullscreen,
+  service-worker lifetime, F1–F12, F14–F18) remain as recorded
+  there, except F13 (closed, fix 49) and F8 (narrowed, see above).
+

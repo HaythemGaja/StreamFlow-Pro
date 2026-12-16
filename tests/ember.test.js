@@ -286,12 +286,15 @@ function loadContent({ local = {}, sync = {}, syncSetImpl, hostname = 'example.c
             onMessage: { addListener: (f) => { msgListener = f; } },
         },
     };
+    const rafCbs = [];
     const sandbox = {
         document: doc,
         chrome,
         location: { hostname, href: `https://${hostname}/watch` },
         navigator: { userActivation: { hasBeenActive: true } },
         AudioContext: MockAudioContext,
+        requestAnimationFrame: (cb) => { rafCbs.push(cb); return rafCbs.length; },
+        cancelAnimationFrame: () => {},
         setTimeout: (cb, ms, ...a) => timers.setTimeout(cb, ms, ...a),
         clearTimeout: (id) => timers.clearTimeout(id),
         setInterval: (cb, ms) => { intervals.push({ cb, ms }); return intervals.length; },
@@ -308,7 +311,8 @@ function loadContent({ local = {}, sync = {}, syncSetImpl, hostname = 'example.c
         return { ret, responses };
     };
     const keydown = (ev) => (winListeners.keydown || []).forEach((f) => f({ preventDefault() {}, ...ev }));
-    return { doc, timers, intervals, winListeners, storageSets, sentRuntime, sendToContent, keydown, sandbox };
+    const flushRaf = () => { const cbs = rafCbs.splice(0, rafCbs.length); cbs.forEach((cb) => cb(0)); };
+    return { doc, timers, intervals, winListeners, storageSets, sentRuntime, sendToContent, keydown, sandbox, rafCbs, flushRaf };
 }
 
 test('content: corrupt stored speed and volume cannot poison playbackRate', () => {
@@ -1004,6 +1008,221 @@ test('pass3: manifest exposes nothing to web pages or other extensions by defaul
     // message this extension or fetch its files unless these are declared.
     assert.equal(manifest.externally_connectable, undefined);
     assert.equal(manifest.web_accessible_resources, undefined);
+});
+
+// ---------- fourth pass: performance (measurable waste) ----------
+test('content4: ad-skipper tick on a video-less frame costs one video scan, not thirteen', () => {
+    const { doc, intervals } = loadContent();
+    const btn = { clicks: 0, offsetParent: {}, click() { this.clicks++; } };
+    const selectors = [];
+    doc.querySelectorAll = (sel) => {
+        selectors.push(sel);
+        if (sel === 'video') return [...doc._videos];
+        return [btn];
+    };
+    const adTick = intervals.find((i) => i.ms === 500).cb;
+    adTick();
+    assert.deepEqual(selectors, ['video'], `video-less tick queries: ${selectors.join(', ')}`);
+    assert.equal(btn.clicks, 0); // no video to skip an ad on: skip buttons untouched
+});
+
+test('content4: ad-skipper still clicks skip buttons when a video is present (control)', () => {
+    const { doc, intervals } = loadContent();
+    const v = makeVideo({ currentSrc: 'https://cdn.example.com/movie.mp4' });
+    doc._videos.push(v);
+    const btn = { clicks: 0, offsetParent: {}, click() { this.clicks++; } };
+    doc.querySelectorAll = (sel) => (sel === 'video' ? [...doc._videos] : [btn]);
+    intervals.find((i) => i.ms === 500).cb();
+    assert.ok(btn.clicks > 0, 'skip button clicked while a video exists');
+    assert.equal(v.playbackRate, 1); // control: content video not sped up
+});
+
+test('content4: polling passes query page-ad state once per tick, not once per video', () => {
+    const { doc, intervals } = loadContent();
+    const vids = [makeVideo({ playbackRate: 5 }), makeVideo({ playbackRate: 5 }), makeVideo({ playbackRate: 5 })];
+    doc._videos.push(...vids);
+    let pageAdNow = false;
+    let pageQueries = 0;
+    doc.querySelector = (sel) => {
+        if (sel.includes('.ad-showing')) { pageQueries++; return pageAdNow ? {} : null; }
+        return null;
+    };
+    const persistTick = intervals[0].cb; // 1000 ms persistence pass, registered first
+    const unmuteTick = intervals.at(-1).cb; // 1000 ms auto-unmute pass, registered last
+    persistTick();
+    assert.equal(pageQueries, 1, 'persistence pass page-ad queries');
+    assert.ok(vids.every((v) => v.playbackRate === 1), 'content videos still enforced');
+    pageQueries = 0;
+    unmuteTick();
+    assert.equal(pageQueries, 1, 'auto-unmute pass page-ad queries');
+    // Control: a page-level ad state still marks every video as an ad.
+    pageAdNow = true;
+    pageQueries = 0;
+    vids.forEach((v) => { v.playbackRate = 5; });
+    persistTick();
+    assert.equal(pageQueries, 1, 'ad-state pass page-ad queries');
+    assert.ok(vids.every((v) => v.playbackRate === 5), 'ad videos left alone by persistence');
+});
+
+test('content4: a scroll storm coalesces to one video scan per animation frame', () => {
+    const { doc, winListeners, flushRaf } = loadContent();
+    doc._videos.push(makeVideo());
+    let videoScans = 0;
+    doc.querySelectorAll = (sel) => {
+        if (sel === 'video') videoScans++;
+        return sel === 'video' ? [...doc._videos] : [];
+    };
+    const scroll = (winListeners.scroll || []);
+    assert.ok(scroll.length > 0, 'scroll handler registered');
+    for (let i = 0; i < 20; i++) scroll.forEach((f) => f({}));
+    assert.equal(videoScans, 0, 'no scan before the frame runs');
+    flushRaf();
+    assert.equal(videoScans, 1, 'one scan for twenty scroll events');
+    (winListeners.resize || []).forEach((f) => f({}));
+    flushRaf();
+    assert.equal(videoScans, 2, 'resize coalesces the same way');
+});
+
+test('content4: HUD mousemove repositioning reads rects once per frame, not per event', () => {
+    const { doc, winListeners, flushRaf } = loadContent();
+    const container = new FakeEl('div');
+    const v = makeVideo({ paused: false });
+    v.parentElement = container;
+    doc._videos.push(v);
+    doc.dispatch('play', { target: v }); // creates HUD, binds container mousemove
+    let rects = 0;
+    v.getBoundingClientRect = () => { rects++; return { width: 640, height: 360, top: 0, left: 0, right: 640, bottom: 360 }; };
+    const mousemove = container.listeners.mousemove && container.listeners.mousemove[0];
+    assert.ok(mousemove, 'container mousemove handler bound');
+    for (let i = 0; i < 30; i++) mousemove({});
+    assert.equal(rects, 0, 'no rect read before the frame runs');
+    flushRaf();
+    assert.equal(rects, 1, 'one rect read for thirty mousemove events');
+    assert.ok(winListeners, 'keydown/scroll space');
+});
+
+// ---------- fourth pass: accessibility (unreachable controls) ----------
+test('popup4: switches carry switch state and operate by keyboard', async () => {
+    const p = loadPopup();
+    const ad = p.el('toggle-adskipper');
+    const next = p.el('toggle-autonext');
+    const amb = p.el('toggle-ambient');
+    assert.equal(ad.getAttribute('aria-checked'), 'true');
+    assert.equal(next.getAttribute('aria-checked'), 'true');
+    assert.equal(amb.getAttribute('aria-checked'), 'false'); // matches the inactive class
+    let prevented = false;
+    amb.dispatch('keydown', { key: 'Enter', target: amb, preventDefault() {} });
+    assert.equal(amb.getAttribute('aria-checked'), 'true');
+    assert.ok(amb.classList.contains('active'));
+    amb.dispatch('keydown', { key: 'a', target: amb, preventDefault() {} });
+    assert.equal(amb.getAttribute('aria-checked'), 'true', 'unrelated keys do not toggle');
+    ad.dispatch('keydown', { key: ' ', target: ad, preventDefault() { prevented = true; } });
+    assert.equal(ad.getAttribute('aria-checked'), 'false');
+    assert.equal(prevented, true, 'Space must not scroll the popup');
+    const off = loadPopup({ local: { cs_auto_next: false } });
+    assert.equal(off.el('toggle-autonext').getAttribute('aria-checked'), 'false', 'stored-off loads unchecked');
+    assert.ok(!off.el('toggle-autonext').classList.contains('active'));
+});
+
+test('popup4: Watch Later drawer row operates by keyboard with expanded state in sync', async () => {
+    const p = loadPopup();
+    const row = p.el('row-wl-toggle');
+    const cont = p.el('wl-container');
+    assert.equal(row.getAttribute('aria-expanded'), 'false');
+    assert.ok(!cont.classList.contains('open'));
+    row.dispatch('keydown', { key: 'Enter', target: row, preventDefault() {} });
+    assert.ok(cont.classList.contains('open'));
+    assert.equal(row.getAttribute('aria-expanded'), 'true');
+    // Keys aimed at the inner Save button belong to the button, not the row.
+    row.dispatch('keydown', { key: 'Enter', target: p.el('btn-save-wl'), preventDefault() {} });
+    assert.ok(cont.classList.contains('open'), 'row handler ignored a button-targeted key');
+    row.dispatch('keydown', { key: ' ', target: row, preventDefault() {} });
+    assert.ok(!cont.classList.contains('open'));
+    assert.equal(row.getAttribute('aria-expanded'), 'false');
+    // Saving a video opens the drawer programmatically; state must follow.
+    p.click('btn-save-wl');
+    await flushMicro();
+    assert.ok(cont.classList.contains('open'));
+    assert.equal(row.getAttribute('aria-expanded'), 'true');
+});
+
+test('popup4: play/pause button label follows the playback state', async () => {
+    const media = { hasVideo: true, hostname: 'example.com', title: 'T', paused: true, currentTime: 0, duration: 100 };
+    const p = loadPopup({ media });
+    await flushMicro();
+    assert.equal(p.el('btn-play-pause').getAttribute('aria-label'), 'Play');
+    media.paused = false;
+    p.intervals[0].cb();
+    await flushMicro();
+    assert.equal(p.el('btn-play-pause').getAttribute('aria-label'), 'Pause');
+});
+
+test('popup4: Watch Later delete button names the item it removes', () => {
+    const p = loadPopup({
+        local: { cs_watch_later: [{ id: 1, title: 'Real One', url: 'https://example.com/v', site: 'Ex', date: 'd' }] },
+    });
+    let delBtn = null;
+    walkAll(p.el('wl-list'), (n) => { if (n._classes.has('wl-btn-del')) delBtn = n; });
+    assert.ok(delBtn, 'delete button rendered');
+    assert.match(delBtn.getAttribute('aria-label') || '', /Remove.*Real One/);
+});
+
+// ---------- fourth pass: static pins ----------
+test('pass4: switches and drawer row carry keyboard and ARIA wiring in the HTML', () => {
+    const html = read('popup.html');
+    for (const id of ['toggle-adskipper', 'toggle-autonext', 'toggle-ambient']) {
+        const tag = html.match(new RegExp(`<div[^>]*id="${id}"[^>]*>`));
+        assert.ok(tag, `${id} present`);
+        assert.ok(tag[0].includes('tabindex="0"'), `${id} is focusable`);
+        assert.ok(tag[0].includes('role="switch"'), `${id} exposes switch role`);
+        assert.ok(/aria-checked="(true|false)"/.test(tag[0]), `${id} starts with a checked state`);
+        assert.ok(tag[0].includes('aria-label="'), `${id} has an accessible name`);
+    }
+    const row = html.match(/<div[^>]*id="row-wl-toggle"[^>]*>/)[0];
+    assert.ok(row.includes('tabindex="0"'), 'drawer row is focusable');
+    assert.ok(row.includes('role="button"'), 'drawer row exposes button role');
+    assert.ok(row.includes('aria-expanded="false"'), 'drawer starts collapsed');
+});
+
+test('pass4: controls with no other name source carry aria-labels', () => {
+    const html = read('popup.html');
+    for (const id of ['gmc-scrubber', 'volume-slider', 'eq-select']) {
+        const tag = html.match(new RegExp(`<(input|select)[^>]*id="${id}"[^>]*>`));
+        assert.ok(tag, `${id} present`);
+        assert.ok(tag[0].includes('aria-label="'), `${id} has an accessible name`);
+    }
+});
+
+test('pass4: focus is visible on popup controls and HUD buttons', () => {
+    const html = read('popup.html');
+    assert.ok(/\.gmc-switch:focus-visible[\s\S]{0,80}outline:/.test(html), 'switch focus ring');
+    assert.ok(/:focus-visible\s*\{[^}]*outline:\s*2px/.test(html), 'select/range focus ring replaces outline:none');
+    assert.ok(read('content.js').includes('.sf-hud-btn:focus-visible'), 'HUD buttons get a focus ring style');
+});
+
+test('pass4: popup text colors meet WCAG AA contrast on their backgrounds (verified sound)', () => {
+    const css = read('popup.html');
+    const hex = (name) => css.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`))[1];
+    const lum = (h) => {
+        const parts = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255)
+            .map((x) => (x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)));
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2];
+    };
+    const ratio = (a, b) => {
+        const [hi, lo] = lum(a) > lum(b) ? [lum(a), lum(b)] : [lum(b), lum(a)];
+        return (hi + 0.05) / (lo + 0.05);
+    };
+    const card = hex('gmc-card');
+    const pairs = [
+        ['text-primary', card], ['text-secondary', card], ['text-secondary', hex('gmc-bg')],
+        ['gmc-blue', card], ['accent-gold', card], ['accent-cyan', card], ['accent-green', card],
+    ];
+    for (const [fg, bg] of pairs) {
+        const r = ratio(hex(fg), bg);
+        assert.ok(r >= 4.5, `${fg} on ${bg} is ${r.toFixed(2)}:1 (AA needs 4.5)`);
+    }
+    assert.ok(ratio('#8a92a6', card) >= 4.5, 'Watch Later meta text meets AA');
+    assert.ok(ratio('#ff5f56', card) >= 4.5, 'delete/clear red meets AA');
 });
 
 

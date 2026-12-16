@@ -48,6 +48,30 @@ document.addEventListener('DOMContentLoaded', () => {
     const wlCount = document.getElementById('wl-count');
     const wlList = document.getElementById('wl-list');
     const wlContainer = document.getElementById('wl-container');
+    const wlRow = document.getElementById('row-wl-toggle');
+
+    // The settings switches are divs (tabindex/role/aria-checked in the
+    // HTML): keep the ARIA state in step with the .active class and let
+    // Enter/Space operate them like a click for keyboard users.
+    function syncSwitch(el, on) {
+        el.classList.toggle('active', on);
+        el.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+    function bindSwitch(el, toggle) {
+        el.addEventListener('click', toggle);
+        el.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                e.preventDefault();
+                toggle();
+            }
+        });
+    }
+    // One place writes the drawer state so aria-expanded can never drift
+    // from the .open class (row click, keyboard, and Save Video paths).
+    function setWlOpen(open) {
+        wlContainer.classList.toggle('open', open);
+        wlRow.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
 
     // ---- Close button: extension popups support window.close() ----
     document.getElementById('btn-close').addEventListener('click', () => window.close());
@@ -104,6 +128,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function setPlayIcon(paused) {
         lastKnownPaused = paused;
+        // The static title cannot convey state; the accessible name can.
+        btnPlayPause.setAttribute('aria-label', paused ? 'Play' : 'Pause');
         const svgPath = btnPlayPause.querySelector('svg path');
         if (svgPath) {
             svgPath.setAttribute('d', paused ? 'M8 5v14l11-7z' : 'M6 19h4V5H6v14zm8-14v14h4V5h-4z');
@@ -272,9 +298,9 @@ document.addEventListener('DOMContentLoaded', () => {
             volumeSlider.value = Math.round(globalVolume * 100);
             volumeVal.innerText = `${Math.round(globalVolume * 100)}%`;
             eqSelect.value = currentEqPreset;
-            toggleAdskipper.classList.toggle('active', adSkipperEnabled);
-            toggleAutonext.classList.toggle('active', autoNextEnabled);
-            toggleAmbient.classList.toggle('active', ambientGlowEnabled);
+            syncSwitch(toggleAdskipper, adSkipperEnabled);
+            syncSwitch(toggleAutonext, autoNextEnabled);
+            syncSwitch(toggleAmbient, ambientGlowEnabled);
             renderWatchLater();
         });
     });
@@ -340,21 +366,21 @@ document.addEventListener('DOMContentLoaded', () => {
         saveSettings();
     });
 
-    toggleAdskipper.addEventListener('click', () => {
+    bindSwitch(toggleAdskipper, () => {
         adSkipperEnabled = !adSkipperEnabled;
-        toggleAdskipper.classList.toggle('active', adSkipperEnabled);
+        syncSwitch(toggleAdskipper, adSkipperEnabled);
         saveSettings();
     });
 
-    toggleAutonext.addEventListener('click', () => {
+    bindSwitch(toggleAutonext, () => {
         autoNextEnabled = !autoNextEnabled;
-        toggleAutonext.classList.toggle('active', autoNextEnabled);
+        syncSwitch(toggleAutonext, autoNextEnabled);
         saveSettings();
     });
 
-    toggleAmbient.addEventListener('click', () => {
+    bindSwitch(toggleAmbient, () => {
         ambientGlowEnabled = !ambientGlowEnabled;
-        toggleAmbient.classList.toggle('active', ambientGlowEnabled);
+        syncSwitch(toggleAmbient, ambientGlowEnabled);
         saveSettings();
     });
 
@@ -366,10 +392,19 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-frame-fwd').addEventListener('click', () => sendTabAction('STEP_FRAME_FWD'));
     document.getElementById('btn-shot').addEventListener('click', () => sendTabAction('TRIGGER_SCREENSHOT'));
 
-    // Watch Later Drawer Toggle
-    document.getElementById('row-wl-toggle').addEventListener('click', (e) => {
+    // Watch Later Drawer Toggle (mouse, and Enter/Space when the row
+    // itself is focused; keys aimed at the inner Save button stay its own)
+    setWlOpen(false);
+    wlRow.addEventListener('click', (e) => {
         if (e.target.id !== 'btn-save-wl') {
-            wlContainer.classList.toggle('open');
+            setWlOpen(!wlContainer.classList.contains('open'));
+        }
+    });
+    wlRow.addEventListener('keydown', (e) => {
+        if (e.target && e.target !== wlRow) return;
+        if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+            e.preventDefault();
+            setWlOpen(!wlContainer.classList.contains('open'));
         }
     });
 
@@ -415,6 +450,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const delBtn = document.createElement('button');
             delBtn.className = 'wl-btn-del';
             delBtn.textContent = '✕';
+            delBtn.setAttribute('aria-label', `Remove ${item.title || 'Saved Video'} from Watch Later`);
             actionsEl.appendChild(playBtn);
             actionsEl.appendChild(delBtn);
             el.appendChild(actionsEl);
@@ -453,7 +489,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Check duplicate
                     if (watchLaterList.some(i => i.url === finalUrl)) {
                         popupToast('ℹ️ Video is already in your Watch Later queue!');
-                        wlContainer.classList.add('open');
+                        setWlOpen(true);
                         return;
                     }
 
@@ -468,7 +504,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     watchLaterList.unshift(newItem);
                     chrome.storage.local.set({ cs_watch_later: watchLaterList }, () => {
                         renderWatchLater();
-                        wlContainer.classList.add('open');
+                        setWlOpen(true);
                     });
                 });
             });
